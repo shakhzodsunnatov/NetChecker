@@ -4,17 +4,17 @@
 // Zero dependencies — pure Node.js built-ins
 //
 // Auto-discovery: tries localhost:9876 first (simulator/iproxy),
-// then NETCHECKER_URL env var (real device Wi-Fi IP)
+// then NETCHECKER_URL env var (real device Wi-Fi IP).
+// NETCHECKER_TOKEN: the token from MCPConfiguration, if the app sets one.
 
+const http = require('http');
 const { randomUUID } = require('crypto');
-const crypto = { randomUUID };
 
-const URLS = [
-    'http://localhost:9876',
-    process.env.NETCHECKER_URL
-].filter(Boolean);
+const URLS = [...new Set(['http://localhost:9876', process.env.NETCHECKER_URL].filter(Boolean))];
+const TOKEN = process.env.NETCHECKER_TOKEN;
 
-let NETCHECKER_URL = URLS[0];
+// The address that answered last time is tried first
+let lastURL = URLS[0];
 
 // ─── MCP Protocol over stdio ──────────────────────────────────────────────────
 
@@ -216,7 +216,7 @@ async function handleToolCall(id, params) {
 
         if (name === 'netchecker_log') {
             const body = {
-                id: crypto.randomUUID(),
+                id: randomUUID(),
                 timestamp: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
                 operationType: args.operationType,
                 source: { toolName: 'claude-code', sessionId: args.sessionId || 'claude-code-session' },
@@ -227,7 +227,6 @@ async function handleToolCall(id, params) {
             if (args.flowId) {
                 body.flowContext = {
                     flowId: args.flowId,
-                    flowName: args.flowId,
                     sequenceNumber: args.sequenceNumber ?? 0
                 };
             }
@@ -256,10 +255,10 @@ async function handleToolCall(id, params) {
                 if (args.expectedFields) body.expectations.expectedFields = args.expectedFields;
             }
 
-            result = await httpPost(`${NETCHECKER_URL}/log`, body);
+            result = await send('POST', `/log`, body);
 
         } else if (name === 'netchecker_flow_start') {
-            result = await httpPost(`${NETCHECKER_URL}/flow/start`, {
+            result = await send('POST', `/flow/start`, {
                 flowId: args.flowId,
                 flowName: args.flowName,
                 ...(args.flowDescription && { flowDescription: args.flowDescription }),
@@ -267,42 +266,45 @@ async function handleToolCall(id, params) {
             });
 
         } else if (name === 'netchecker_flow_end') {
-            result = await httpPost(`${NETCHECKER_URL}/flow/end`, {
+            result = await send('POST', `/flow/end`, {
                 flowId: args.flowId,
                 status: args.status || 'completed'
             });
 
         } else if (name === 'netchecker_status') {
-            result = await httpGet(`${NETCHECKER_URL}/status`);
+            result = await send('GET', `/status`);
 
         } else if (name === 'netchecker_list') {
             const limit = args.limit || 50;
             const filter = args.filter || 'all';
-            result = await httpGet(`${NETCHECKER_URL}/records?limit=${limit}&filter=${filter}`);
+            result = await send('GET', `/records?limit=${encodeURIComponent(limit)}&filter=${encodeURIComponent(filter)}`);
 
         } else if (name === 'netchecker_get_record') {
-            result = await httpGet(`${NETCHECKER_URL}/records/${args.recordId}`);
+            result = await send('GET', `/records/${encodeURIComponent(args.recordId)}`);
 
         } else if (name === 'netchecker_clear') {
-            result = await httpDelete(`${NETCHECKER_URL}/records`);
+            result = await send('DELETE', `/records`);
 
         } else if (name === 'netchecker_execute') {
-            result = await httpPost(`${NETCHECKER_URL}/execute`, {
+            result = await send('POST', `/execute`, {
                 url: args.url,
                 method: args.method || 'GET',
                 headers: args.headers || {},
                 body: args.body,
                 timeoutSeconds: args.timeoutSeconds || 30
-            });
+            }, ((args.timeoutSeconds || 30) + 5) * 1000);
 
         } else if (name === 'netchecker_triggers') {
-            result = await httpGet(`${NETCHECKER_URL}/triggers`);
+            result = await send('GET', `/triggers`);
 
         } else if (name === 'netchecker_trigger') {
-            result = await httpPost(`${NETCHECKER_URL}/trigger`, {
+            result = await send('POST', `/trigger`, {
                 tag: args.tag,
                 params: args.params || {}
-            });
+            }, 30000);
+
+        } else {
+            throw new Error(`Unknown tool: ${name}`);
         }
 
         respond(id, {
@@ -310,16 +312,8 @@ async function handleToolCall(id, params) {
         });
 
     } catch (err) {
-        // Auto-fallback: try next URL if current one fails
-        const currentIdx = URLS.indexOf(NETCHECKER_URL);
-        const nextIdx = (currentIdx + 1) % URLS.length;
-        if (URLS.length > 1 && URLS[nextIdx] !== NETCHECKER_URL) {
-            NETCHECKER_URL = URLS[nextIdx];
-            return handleToolCall(id, params); // retry with next URL
-        }
-
         respond(id, {
-            content: [{ type: 'text', text: `NetChecker unreachable at ${URLS.join(', ')}.\nMake sure the app is running and MCP server is started.` }],
+            content: [{ type: 'text', text: err.message }],
             isError: true
         });
     }
@@ -327,79 +321,59 @@ async function handleToolCall(id, params) {
 
 // ─── HTTP Helpers ─────────────────────────────────────────────────────────────
 
-function httpPost(url, body) {
-    return new Promise((resolve, reject) => {
-        const http = require('http');
-        const data = JSON.stringify(body);
-        const u = new URL(url);
+const CONNECT_TIMEOUT = 3000;
 
-        const req = http.request({
-            hostname: u.hostname,
-            port: u.port || 80,
-            path: u.pathname,
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Content-Length': Buffer.byteLength(data)
-            }
-        }, (res) => {
-            let out = '';
-            res.on('data', c => out += c);
-            res.on('end', () => {
-                try { resolve(JSON.parse(out)); } catch { resolve({ ok: true }); }
-            });
-        });
-
-        req.on('error', reject);
-        req.setTimeout(5000, () => req.destroy(new Error('timeout after 5s')));
-        req.write(data);
-        req.end();
-    });
+// Tries each address once. A request that reached the app is never sent again:
+// /execute and /trigger must not run twice.
+async function send(method, path, body, timeout = 10000) {
+    const urls = [lastURL, ...URLS.filter(url => url !== lastURL)];
+    for (const url of urls) {
+        try {
+            const result = await request(method, url + path, body, timeout);
+            lastURL = url;
+            return result;
+        } catch (err) {
+            if (err.reachedApp) throw err;
+        }
+    }
+    throw new Error(`NetChecker unreachable at ${URLS.join(', ')}.\nMake sure the app is running and MCP server is started.`);
 }
 
-function httpGet(url) {
+function request(method, url, body, timeout) {
     return new Promise((resolve, reject) => {
-        const http = require('http');
-        const u = new URL(url);
+        const data = body === undefined ? undefined : JSON.stringify(body);
+        const headers = {};
+        if (data !== undefined) {
+            headers['Content-Type'] = 'application/json';
+            headers['Content-Length'] = Buffer.byteLength(data);
+        }
+        if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
 
-        const req = http.get({
-            hostname: u.hostname,
-            port: u.port || 80,
-            path: u.pathname + (u.search || '')
-        }, (res) => {
+        let reachedApp = false;
+        const fail = (message) => reject(Object.assign(new Error(message), { reachedApp }));
+
+        const req = http.request(url, { method, headers, agent: false }, (res) => {
             let out = '';
-            res.on('data', c => out += c);
+            res.setEncoding('utf8');
+            res.on('data', chunk => out += chunk);
+            res.on('error', err => fail(err.message));
             res.on('end', () => {
-                try { resolve(JSON.parse(out)); } catch { resolve({ raw: out }); }
+                let json;
+                try { json = JSON.parse(out); } catch { json = { raw: out }; }
+                if (res.statusCode >= 400) fail(json.error || `HTTP ${res.statusCode}`);
+                else resolve(json);
             });
         });
 
-        req.on('error', reject);
-        req.setTimeout(5000, () => req.destroy(new Error('timeout after 5s')));
-    });
-}
-
-function httpDelete(url) {
-    return new Promise((resolve, reject) => {
-        const http = require('http');
-        const u = new URL(url);
-
-        const req = http.request({
-            hostname: u.hostname,
-            port: u.port || 80,
-            path: u.pathname,
-            method: 'DELETE'
-        }, (res) => {
-            let out = '';
-            res.on('data', c => out += c);
-            res.on('end', () => {
-                try { resolve(JSON.parse(out)); } catch { resolve({ ok: true }); }
-            });
-        });
-
-        req.on('error', reject);
-        req.setTimeout(5000, () => req.destroy(new Error('timeout after 5s')));
-        req.end();
+        let timer = setTimeout(() => req.destroy(new Error('Connection timed out')), CONNECT_TIMEOUT);
+        req.on('socket', socket => socket.once('connect', () => {
+            reachedApp = true;
+            clearTimeout(timer);
+            timer = setTimeout(() => req.destroy(new Error(`No answer in ${timeout / 1000} s`)), timeout);
+        }));
+        req.on('error', err => fail(err.message));
+        req.on('close', () => clearTimeout(timer));
+        req.end(data);
     });
 }
 

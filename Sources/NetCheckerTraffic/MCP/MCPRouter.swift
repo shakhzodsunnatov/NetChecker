@@ -4,9 +4,6 @@ import Foundation
 @MainActor
 final class MCPRouter {
 
-    /// Максимальный размер payload (по умолчанию 5 MB)
-    var maxPayloadSize: Int = 5 * 1024 * 1024
-
     /// JSON-декодер с ISO8601 датами (поддерживает формат с миллисекундами и без)
     private let decoder: JSONDecoder = {
         let d = JSONDecoder()
@@ -31,16 +28,6 @@ final class MCPRouter {
 
     /// Обработать входящий запрос
     func handle(_ request: MCPHTTPRequest) async -> MCPHTTPResponse {
-        // CORS preflight
-        if request.method == "OPTIONS" {
-            return .corsOK()
-        }
-
-        // Проверка размера payload
-        if let body = request.body, body.count > maxPayloadSize {
-            return .error("Payload too large (max \(maxPayloadSize) bytes)", statusCode: 413)
-        }
-
         // Роутинг по path + method (cleanPath убирает query string)
         let path = request.cleanPath
         switch (request.method, path) {
@@ -116,7 +103,7 @@ final class MCPRouter {
         }
 
         // Конвертация в TrafficRecord и сохранение
-        let record = Self.convertToTrafficRecord(validatedEntry)
+        let record = MCPRecordMapper.record(from: validatedEntry)
         TrafficStore.shared.add(record)
 
         return .json([
@@ -152,7 +139,7 @@ final class MCPRouter {
                 )
             }
 
-            let record = Self.convertToTrafficRecord(validatedEntry)
+            let record = MCPRecordMapper.record(from: validatedEntry)
             TrafficStore.shared.add(record)
             recordIds.append(record.id.uuidString)
             totalViolations += validatedEntry.expectations?.violations?.count ?? 0
@@ -266,24 +253,14 @@ final class MCPRouter {
         let store = TrafficStore.shared
 
         // Параметры: ?limit=50&filter=mcp / all / errors
-        let limit = request.queryInt("limit") ?? 50
+        let limit = min(max(request.queryInt("limit") ?? 50, 1), 200)
         let filter = request.queryString("filter") ?? "all"
 
-        let allRecords = store.lastRecords(min(limit, 200))
-        let filtered: [TrafficRecord]
-        switch filter {
-        case "mcp":
-            filtered = allRecords.filter { $0.metadata.mcpSource != nil }
-        case "errors":
-            filtered = allRecords.filter {
-                if case .failed = $0.state { return true }
-                return false
-            }
-        default:
-            filtered = allRecords
-        }
+        var condition = TrafficFilter()
+        condition.onlyMCP = filter == "mcp"
+        condition.onlyErrors = filter == "errors"
 
-        let records = filtered.map { Self.summarizeRecord($0) }
+        let records = store.records(matching: condition).suffix(limit).map { MCPRecordMapper.summary(of: $0) }
         return .json([
             "total": store.count,
             "returned": records.count,
@@ -298,7 +275,7 @@ final class MCPRouter {
               let record = TrafficStore.shared.record(for: uuid) else {
             return .error("Record not found: \(id)", statusCode: 404)
         }
-        return .json(["record": Self.detailRecord(record)])
+        return .json(["record": MCPRecordMapper.details(of: record)])
     }
 
     /// Очистить все записи
@@ -353,7 +330,7 @@ final class MCPRouter {
             return .error("Invalid JSON: \(error.localizedDescription)")
         }
 
-        guard let url = URL(string: req.url) else {
+        guard let url = URL(string: req.url), ["http", "https"].contains(url.scheme?.lowercased()) else {
             return .error("Invalid URL: \(req.url)")
         }
 
@@ -381,8 +358,9 @@ final class MCPRouter {
             var result: [String: Any] = [
                 "statusCode": httpResponse.statusCode,
                 "duration": round(duration * 1000) / 1000,
-                "headers": Dictionary(uniqueKeysWithValues:
-                    httpResponse.allHeaderFields.map { ("\($0.key)", "\($0.value)") }
+                "headers": Dictionary(
+                    httpResponse.allHeaderFields.map { ("\($0.key)", "\($0.value)") },
+                    uniquingKeysWith: { first, _ in first }
                 ),
                 "bodySize": data.count
             ]
@@ -466,179 +444,5 @@ final class MCPRouter {
                 "error": error.localizedDescription
             ])
         }
-    }
-
-    // MARK: - Сериализация TrafficRecord
-
-    /// Краткое представление записи для списка
-    private static func summarizeRecord(_ r: TrafficRecord) -> [String: Any] {
-        var item: [String: Any] = [
-            "id": r.id.uuidString,
-            "timestamp": ISO8601DateFormatter().string(from: r.timestamp),
-            "url": r.request.url.absoluteString,
-            "method": r.request.method.rawValue,
-            "duration": r.duration
-        ]
-        if let resp = r.response {
-            item["statusCode"] = resp.statusCode
-        }
-        switch r.state {
-        case .completed: item["state"] = "completed"
-        case .failed(let e): item["state"] = "failed"; item["error"] = e.localizedDescription
-        case .pending: item["state"] = "pending"
-        default: item["state"] = "unknown"
-        }
-        if let mcp = r.metadata.mcpSource {
-            item["mcpTool"] = mcp.toolName
-        }
-        if !r.metadata.tags.isEmpty {
-            item["tags"] = r.metadata.tags
-        }
-        return item
-    }
-
-    /// Детальное представление записи
-    private static func detailRecord(_ r: TrafficRecord) -> [String: Any] {
-        var item = summarizeRecord(r)
-        item["requestHeaders"] = r.request.headers
-        if let body = r.request.body,
-           let text = String(data: body, encoding: .utf8) {
-            item["requestBody"] = text
-        }
-        if let resp = r.response {
-            item["responseHeaders"] = resp.headers
-            if let body = resp.body,
-               let text = String(data: body, encoding: .utf8) {
-                item["responseBody"] = text
-            }
-        }
-        return item
-    }
-
-    // MARK: - Конвертация MCPLogEntry → TrafficRecord
-
-    /// Конвертировать MCP-запись в TrafficRecord для TrafficStore
-    static func convertToTrafficRecord(_ entry: MCPLogEntry) -> TrafficRecord {
-        let request: RequestData
-        let response: ResponseData?
-        let duration: TimeInterval
-
-        switch entry.payload {
-        case .networkCall(let net):
-            let url = URL(string: net.url) ?? URL(string: "mcp://\(entry.source.toolName)/unknown")!
-            request = RequestData(
-                url: url,
-                method: HTTPMethod(rawValue: net.method.uppercased()) ?? .get,
-                headers: net.requestHeaders ?? [:],
-                body: net.requestBody?.data(using: .utf8)
-            )
-            if let statusCode = net.statusCode {
-                response = ResponseData(
-                    statusCode: statusCode,
-                    headers: net.responseHeaders ?? [:],
-                    body: net.responseBody?.data(using: .utf8)
-                )
-            } else {
-                response = nil
-            }
-            duration = net.duration ?? 0
-
-        case .fileOperation(let file):
-            let url = URL(string: "mcp://\(entry.source.toolName)/file/\(file.operation)")!
-            request = RequestData(
-                url: url,
-                method: file.operation == "read" ? .get : .post,
-                headers: ["X-MCP-FilePath": file.filePath],
-                body: file.contentPreview?.data(using: .utf8)
-            )
-            response = ResponseData(
-                statusCode: 200,
-                headers: [:],
-                body: "Lines: \(file.lineCount ?? 0), Size: \(file.sizeBytes ?? 0)".data(using: .utf8)
-            )
-            duration = 0
-
-        case .commandResult(let cmd):
-            let url = URL(string: "mcp://\(entry.source.toolName)/command")!
-            request = RequestData(
-                url: url,
-                method: .post,
-                headers: ["X-MCP-Command": cmd.command],
-                body: cmd.command.data(using: .utf8)
-            )
-            let exitCode = cmd.exitCode ?? 0
-            response = ResponseData(
-                statusCode: exitCode == 0 ? 200 : 500,
-                headers: ["X-Exit-Code": "\(exitCode)"],
-                body: (cmd.stdout ?? cmd.stderr ?? "").data(using: .utf8)
-            )
-            duration = cmd.duration ?? 0
-
-        case .testResult(let test):
-            let url = URL(string: "mcp://\(entry.source.toolName)/test/\(test.testName)")!
-            request = RequestData(
-                url: url,
-                method: .get,
-                headers: ["X-MCP-TestSuite": test.testSuite ?? ""],
-                body: nil
-            )
-            response = ResponseData(
-                statusCode: test.passed ? 200 : 500,
-                headers: ["X-Test-Passed": "\(test.passed)"],
-                body: test.errorMessage?.data(using: .utf8)
-            )
-            duration = test.duration ?? 0
-
-        case .raw(let text):
-            let url = URL(string: "mcp://\(entry.source.toolName)/raw")!
-            request = RequestData(
-                url: url,
-                method: .post,
-                headers: [:],
-                body: text.data(using: .utf8)
-            )
-            response = nil
-            duration = 0
-        }
-
-        // Собираем теги
-        var tags = entry.tags
-        tags.append("mcp")
-        tags.append(entry.operationType.rawValue)
-        tags.append(entry.source.toolName)
-        if let violations = entry.expectations?.violations {
-            for v in violations {
-                tags.append("violation:\(v.field)")
-            }
-        }
-
-        let state: TrafficRecordState
-        if let violations = entry.expectations?.violations, !violations.isEmpty,
-           violations.contains(where: { $0.severity >= .error }) {
-            state = .failed(TrafficError(
-                code: -1,
-                domain: "mcp.violation",
-                localizedDescription: "Schema violations detected"
-            ))
-        } else if response != nil {
-            state = .completed
-        } else {
-            state = .pending
-        }
-
-        var metadata = TrafficMetadata(from: request.url)
-        metadata.tags = tags
-        metadata.sdkSource = entry.source.toolName
-        metadata.mcpSource = entry.source
-
-        return TrafficRecord(
-            id: entry.id,
-            timestamp: entry.timestamp,
-            duration: duration,
-            state: state,
-            request: request,
-            response: response,
-            metadata: metadata
-        )
     }
 }

@@ -8,24 +8,11 @@ struct MCPHTTPRequest: Sendable {
     /// Путь запроса
     let path: String
 
-    /// Заголовки
+    /// Заголовки, имена в нижнем регистре
     let headers: [String: String]
 
     /// Тело запроса
     let body: Data?
-
-    /// Content-Type заголовок
-    var contentType: String? {
-        headers["content-type"] ?? headers["Content-Type"]
-    }
-
-    /// Content-Length заголовок
-    var contentLength: Int? {
-        if let value = headers["content-length"] ?? headers["Content-Length"] {
-            return Int(value)
-        }
-        return nil
-    }
 
     /// Путь без query string
     var cleanPath: String {
@@ -91,26 +78,7 @@ struct MCPHTTPResponse: Sendable {
         return MCPHTTPResponse(
             statusCode: statusCode,
             statusText: statusText(for: statusCode),
-            headers: [
-                "Content-Type": "application/json",
-                "Access-Control-Allow-Origin": "*"
-            ],
-            body: body
-        )
-    }
-
-    /// JSON-ответ из Encodable
-    static func jsonEncodable<T: Encodable>(_ value: T, statusCode: Int = 200) -> MCPHTTPResponse {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let body = try? encoder.encode(value)
-        return MCPHTTPResponse(
-            statusCode: statusCode,
-            statusText: statusText(for: statusCode),
-            headers: [
-                "Content-Type": "application/json",
-                "Access-Control-Allow-Origin": "*"
-            ],
+            headers: ["Content-Type": "application/json"],
             body: body
         )
     }
@@ -120,29 +88,16 @@ struct MCPHTTPResponse: Sendable {
         json(["error": message], statusCode: statusCode)
     }
 
-    /// CORS preflight
-    static func corsOK() -> MCPHTTPResponse {
-        MCPHTTPResponse(
-            statusCode: 204,
-            statusText: "No Content",
-            headers: [
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                "Access-Control-Allow-Headers": "Content-Type",
-                "Access-Control-Max-Age": "86400"
-            ],
-            body: nil
-        )
-    }
-
     private static func statusText(for code: Int) -> String {
         switch code {
         case 200: return "OK"
         case 201: return "Created"
         case 204: return "No Content"
         case 400: return "Bad Request"
+        case 401: return "Unauthorized"
+        case 403: return "Forbidden"
         case 404: return "Not Found"
-        case 405: return "Method Not Allowed"
+        case 411: return "Length Required"
         case 413: return "Payload Too Large"
         case 500: return "Internal Server Error"
         default: return "Unknown"
@@ -150,73 +105,57 @@ struct MCPHTTPResponse: Sendable {
     }
 }
 
-/// Парсер HTTP-запросов из сырых байтов TCP
+/// Парсер HTTP-запросов из байтов TCP-соединения
 enum MCPRequestParser {
+    enum Result {
+        case complete(MCPHTTPRequest)
+        /// Пришла только часть запроса, нужно ждать следующие байты
+        case incomplete
+        /// Запрос не разобрать, соединение нужно закрыть с этим ответом
+        case invalid(MCPHTTPResponse)
+    }
 
-    /// Максимальный размер заголовков (64 KB)
-    static let maxHeaderSize = 64 * 1024
+    private static let maxHeaderSize = 64 * 1024
+    private static let separator = Data("\r\n\r\n".utf8)
 
-    /// Разделитель заголовков и тела
-    private static let headerBodySeparator = Data("\r\n\r\n".utf8)
-
-    /// Распарсить данные в HTTP-запрос
-    /// - Returns: (запрос, оставшиеся байты) или nil при неполных данных
-    static func parse(_ data: Data) -> MCPHTTPRequest? {
-        // Ищем разделитель заголовков и тела
-        guard let separatorRange = data.range(of: headerBodySeparator) else {
-            return nil // Заголовки ещё не полностью получены
+    /// Разобрать всё, что уже пришло по соединению
+    static func parse(_ data: Data, maxBodySize: Int = 5 * 1024 * 1024) -> Result {
+        guard let separatorRange = data.range(of: separator) else {
+            return data.count > maxHeaderSize ? .invalid(.error("Headers are too large")) : .incomplete
+        }
+        guard let head = String(data: data[..<separatorRange.lowerBound], encoding: .utf8) else {
+            return .invalid(.error("Malformed HTTP request"))
         }
 
-        let headerData = data[data.startIndex..<separatorRange.lowerBound]
-
-        guard headerData.count <= maxHeaderSize else {
-            return nil // Заголовки слишком большие
+        let lines = head.components(separatedBy: "\r\n")
+        let requestLine = lines[0].split(separator: " ")
+        guard requestLine.count == 3, requestLine[2].hasPrefix("HTTP/") else {
+            return .invalid(.error("Malformed HTTP request"))
         }
 
-        guard let headerString = String(data: headerData, encoding: .utf8) else {
-            return nil
-        }
-
-        let lines = headerString.components(separatedBy: "\r\n")
-        guard !lines.isEmpty else { return nil }
-
-        // Парсим request line: "POST /log HTTP/1.1"
-        let requestLineParts = lines[0].components(separatedBy: " ")
-        guard requestLineParts.count >= 2 else { return nil }
-
-        let method = requestLineParts[0].uppercased()
-        let path = requestLineParts[1]
-
-        // Парсим заголовки
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
-            guard let colonIndex = line.firstIndex(of: ":") else { continue }
-            let key = String(line[line.startIndex..<colonIndex]).trimmingCharacters(in: .whitespaces)
-            let value = String(line[line.index(after: colonIndex)...]).trimmingCharacters(in: .whitespaces)
-            headers[key] = value
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            headers[line[..<colon].lowercased()] = value
         }
 
-        // Читаем body
-        let bodyStart = separatorRange.upperBound
-        let body: Data?
-        if let contentLength = Int(headers["Content-Length"] ?? headers["content-length"] ?? "0"),
-           contentLength > 0 {
-            let availableBytes = data.count - (bodyStart - data.startIndex)
-            if availableBytes >= contentLength {
-                body = data[bodyStart..<(bodyStart + contentLength)]
-            } else {
-                return nil // Тело ещё не полностью получено
-            }
-        } else {
-            let remaining = data[bodyStart...]
-            body = remaining.isEmpty ? nil : Data(remaining)
+        guard headers["transfer-encoding"] == nil else {
+            return .invalid(.error("Chunked bodies are not supported, send Content-Length", statusCode: 411))
+        }
+        let length = headers["content-length"].map { Int($0) ?? -1 } ?? 0
+        guard length >= 0 else { return .invalid(.error("Invalid Content-Length")) }
+        guard length <= maxBodySize else {
+            return .invalid(.error("Payload too large (max \(maxBodySize) bytes)", statusCode: 413))
         }
 
-        return MCPHTTPRequest(
-            method: method,
-            path: path,
+        let received = data[separatorRange.upperBound...]
+        guard received.count >= length else { return .incomplete }
+        return .complete(MCPHTTPRequest(
+            method: requestLine[0].uppercased(),
+            path: String(requestLine[1]),
             headers: headers,
-            body: body
-        )
+            body: length > 0 ? Data(received.prefix(length)) : nil
+        ))
     }
 }

@@ -87,14 +87,10 @@ public struct ResponseData: Codable, Sendable, Hashable {
 
     // MARK: - Computed Properties
 
-    /// Статус сообщение
+    /// Название статуса: `Not Found`
     public var statusMessage: String {
-        HTTPURLResponse.localizedString(forStatusCode: statusCode)
-    }
-
-    /// Полный статус (код + сообщение)
-    public var fullStatus: String {
-        "\(statusCode) \(statusMessage)"
+        // Система называет 200 словами «no error»
+        statusCode == 200 ? "OK" : HTTPURLResponse.localizedString(forStatusCode: statusCode).capitalized
     }
 
     /// Тело как строка (UTF-8)
@@ -103,58 +99,9 @@ public struct ResponseData: Codable, Sendable, Hashable {
         return String(data: body, encoding: .utf8)
     }
 
-    /// Является ли ответ успешным
-    public var isSuccess: Bool {
-        statusCategory.isSuccess
-    }
-
     /// Является ли ответ ошибкой
     public var isError: Bool {
         statusCategory.isError
-    }
-
-    /// Является ли ответ редиректом
-    public var isRedirect: Bool {
-        statusCategory == .redirect
-    }
-
-    /// Content-Length из заголовков
-    public var contentLength: Int64? {
-        if let lengthStr = headers["Content-Length"] ?? headers["content-length"],
-           let length = Int64(lengthStr) {
-            return length
-        }
-        return nil
-    }
-
-    /// Server заголовок
-    public var serverInfo: String? {
-        headers["Server"] ?? headers["server"]
-    }
-
-    /// Date заголовок
-    public var dateHeader: String? {
-        headers["Date"] ?? headers["date"]
-    }
-
-    /// Cache-Control заголовок
-    public var cacheControl: String? {
-        headers["Cache-Control"] ?? headers["cache-control"]
-    }
-
-    /// ETag заголовок
-    public var etag: String? {
-        headers["ETag"] ?? headers["etag"]
-    }
-
-    /// Last-Modified заголовок
-    public var lastModified: String? {
-        headers["Last-Modified"] ?? headers["last-modified"]
-    }
-
-    /// Форматированный размер
-    public var formattedBodySize: String {
-        ByteCountFormatter.string(fromByteCount: bodySize, countStyle: .file)
     }
 }
 
@@ -190,52 +137,5 @@ public struct RedirectHop: Codable, Sendable, Hashable, Identifiable {
         self.statusCode = statusCode
         self.headers = headers
         self.timestamp = timestamp
-    }
-
-    /// Тип редиректа
-    public var redirectType: RedirectType {
-        RedirectType(statusCode: statusCode)
-    }
-}
-
-// MARK: - Redirect Type
-
-public enum RedirectType: String, Codable, Sendable {
-    case movedPermanently // 301
-    case found // 302
-    case seeOther // 303
-    case temporaryRedirect // 307
-    case permanentRedirect // 308
-    case other
-
-    public init(statusCode: Int) {
-        switch statusCode {
-        case 301: self = .movedPermanently
-        case 302: self = .found
-        case 303: self = .seeOther
-        case 307: self = .temporaryRedirect
-        case 308: self = .permanentRedirect
-        default: self = .other
-        }
-    }
-
-    public var displayName: String {
-        switch self {
-        case .movedPermanently: return "Moved Permanently (301)"
-        case .found: return "Found (302)"
-        case .seeOther: return "See Other (303)"
-        case .temporaryRedirect: return "Temporary Redirect (307)"
-        case .permanentRedirect: return "Permanent Redirect (308)"
-        case .other: return "Other Redirect"
-        }
-    }
-
-    public var isPermanent: Bool {
-        switch self {
-        case .movedPermanently, .permanentRedirect:
-            return true
-        default:
-            return false
-        }
     }
 }

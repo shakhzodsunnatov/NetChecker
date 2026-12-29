@@ -33,7 +33,7 @@ let package = Package(
         // Tests
         .testTarget(
             name: "NetCheckerTrafficTests",
-            dependencies: ["NetCheckerTrafficCore"],
+            dependencies: ["NetCheckerTrafficCore", "NetCheckerTraffic"],
             path: "Tests/NetCheckerTrafficTests"
         ),
     ]

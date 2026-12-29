@@ -1,137 +1,81 @@
 import Foundation
+import os
 
-/// URLProtocol для перехвата HTTP/HTTPS запросов
-public final class NetCheckerURLProtocol: URLProtocol {
-    // MARK: - Constants
+/// Перехватывает HTTP/HTTPS запросы приложения.
+///
+/// Решение о моке и окружении принимается прямо на потоке загрузки: запрос не ждёт главный поток.
+/// Запись в `TrafficStore` уходит на главный поток отдельно.
+public final class NetCheckerURLProtocol: URLProtocol, @unchecked Sendable {
+    // MARK: - Общее состояние
 
-    /// Ключ для маркировки обработанных запросов
+    private struct Shared: Sendable {
+        var isIntercepting = false
+        var configuration = InterceptorConfiguration.default
+        var filter = InterceptionFilter(.default)
+    }
+
     private static let handledKey = "NetCheckerHandled"
+    private static let recordIDKey = "NetCheckerRecordID"
+    private static let shared = OSAllocatedUnfairLock(initialState: Shared())
 
-    // MARK: - Thread-Safe State
-
-    /// Thread-safe flag for interception state (accessed from canInit)
-    private static var _isIntercepting: Bool = false
-    private static let lock = NSLock()
-
-    /// Thread-safe configuration snapshot
-    private static var _configSnapshot: InterceptorConfiguration = .default
-
-    /// Update interception state (called from main actor)
-    static func setIntercepting(_ enabled: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        _isIntercepting = enabled
-    }
-
-    /// Update configuration snapshot (called from main actor)
-    static func updateConfiguration(_ config: InterceptorConfiguration) {
-        lock.lock()
-        defer { lock.unlock() }
-        _configSnapshot = config
-    }
-
-    private static var isIntercepting: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return _isIntercepting
-    }
-
-    private static var configSnapshot: InterceptorConfiguration {
-        lock.lock()
-        defer { lock.unlock() }
-        return _configSnapshot
-    }
-
-    // MARK: - Properties
-
-    private var dataTask: URLSessionDataTask?
-    private var receivedData: Data = Data()
-    private var receivedResponse: HTTPURLResponse?
-    private var startTime: Date = Date()
-    private var recordId: UUID?
-
-    /// Thread-safe flag for response breakpoint (written on MainActor, read on URLSession delegate queue)
-    private var _shouldPauseOnResponse: Bool = false
-    private let responsePauseLock = NSLock()
-
-    private var shouldPauseOnResponse: Bool {
-        get {
-            responsePauseLock.lock()
-            defer { responsePauseLock.unlock() }
-            return _shouldPauseOnResponse
-        }
-        set {
-            responsePauseLock.lock()
-            defer { responsePauseLock.unlock() }
-            _shouldPauseOnResponse = newValue
-        }
-    }
-
-    private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.protocolClasses = [] // Prevent recursion
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    /// Одна сессия на все запросы: соединения переиспользуются, как и без NetChecker.
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.protocolClasses = []
+        // Ограничение на число соединений задаёт сессия приложения, здесь оно не должно мешать
+        configuration.httpMaximumConnectionsPerHost = 32
+        return URLSession(configuration: configuration)
     }()
 
-    // MARK: - URLProtocol Override
+    static func setIntercepting(_ enabled: Bool) {
+        shared.withLock { $0.isIntercepting = enabled }
+    }
+
+    /// Запрос, запись которого получит заданный идентификатор
+    static func assign(recordID: UUID, to request: URLRequest) -> URLRequest {
+        guard let mutable = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest else { return request }
+        URLProtocol.setProperty(recordID.uuidString, forKey: recordIDKey, in: mutable)
+        return mutable as URLRequest
+    }
+
+    static func updateConfiguration(_ configuration: InterceptorConfiguration) {
+        let filter = InterceptionFilter(configuration)
+        shared.withLock {
+            $0.configuration = configuration
+            $0.filter = filter
+        }
+    }
+
+    // MARK: - Состояние запроса
+
+    private struct State {
+        /// Загрузку остановили: приложению больше ничего не отправляем
+        var isStopped = false
+        /// Итог уже записан в `TrafficStore`
+        var isRecorded = false
+        var task: URLSessionDataTask?
+        var delayed: DispatchWorkItem?
+    }
+
+    private let state = OSAllocatedUnfairLock(uncheckedState: State())
+    private var recordID = UUID()
+    private var startedAt = Date()
+    private var configuration = InterceptorConfiguration.default
+    private var clientRunLoop: CFRunLoop?
+    private var clientMode: CFRunLoopMode = .defaultMode
+
+    // Меняются только в очереди делегата сессии
+    private var response: HTTPURLResponse?
+    private var body = Data()
+    private var bodySize: Int64 = 0
+    private var metrics: URLSessionTaskTransactionMetrics?
+
+    // MARK: - URLProtocol
 
     public override class func canInit(with request: URLRequest) -> Bool {
-        // Skip already handled requests
-        if URLProtocol.property(forKey: handledKey, in: request) != nil {
-            return false
-        }
-
-        // Check if interception is enabled (thread-safe)
-        guard isIntercepting else {
-            return false
-        }
-
-        // Get thread-safe configuration snapshot
-        let config = configSnapshot
-
-        // Check callback filter
-        if let shouldIntercept = config.shouldIntercept {
-            if !shouldIntercept(request) {
-                return false
-            }
-        }
-
-        guard let url = request.url, let host = url.host else {
-            return false
-        }
-
-        // Check ignore hosts
-        if config.ignoreHosts.contains(host.lowercased()) {
-            return false
-        }
-
-        // Check capture hosts (if specified)
-        if let captureHosts = config.captureHosts {
-            if !captureHosts.contains(host.lowercased()) {
-                return false
-            }
-        }
-
-        // Check methods
-        if let captureMethods = config.captureMethods {
-            let method = HTTPMethod(from: request)
-            if !captureMethods.contains(method) {
-                return false
-            }
-        }
-
-        // Check path patterns
-        for pattern in config.ignorePathPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
-                let path = url.path
-                let range = NSRange(path.startIndex..., in: path)
-                if regex.firstMatch(in: path, options: [], range: range) != nil {
-                    return false
-                }
-            }
-        }
-
-        return true
+        guard URLProtocol.property(forKey: handledKey, in: request) == nil else { return false }
+        let (isIntercepting, filter) = shared.withLock { ($0.isIntercepting, $0.filter) }
+        return isIntercepting && filter.allows(request)
     }
 
     public override class func canonicalRequest(for request: URLRequest) -> URLRequest {
@@ -139,131 +83,178 @@ public final class NetCheckerURLProtocol: URLProtocol {
     }
 
     public override func startLoading() {
-        startTime = Date()
+        startedAt = Date()
+        if let id = URLProtocol.property(forKey: Self.recordIDKey, in: request) as? String {
+            recordID = UUID(uuidString: id) ?? recordID
+        }
+        configuration = Self.shared.withLock { $0.configuration }
+        clientRunLoop = CFRunLoopGetCurrent()
+        clientMode = CFRunLoopCopyCurrentMode(clientRunLoop) ?? .defaultMode
 
-        // Create a mutable copy and mark as handled
-        guard let mutableRequest = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest else {
-            client?.urlProtocol(self, didFailWithError: NSError(domain: NSURLErrorDomain, code: NSURLErrorUnknown))
+        let request = self.request
+        guard request.httpBody == nil, let stream = request.httpBodyStream else {
+            begin(request)
             return
         }
-
-        URLProtocol.setProperty(true, forKey: Self.handledKey, in: mutableRequest)
-
-        // Create and store traffic record
-        let record = TrafficRecord(from: mutableRequest as URLRequest)
-        recordId = record.id
-
-        // Perform main actor operations and then start the request
-        Task { @MainActor [weak self] in
-            guard let self = self else { return }
-
-            // Apply environment URL rewriting and headers
-            let rewriteResult = EnvironmentStore.shared.rewrite(mutableRequest.url)
-
-            // Apply rewritten URL if different
-            if let rewrittenURL = rewriteResult.url {
-                mutableRequest.url = rewrittenURL
-            }
-
-            // Apply environment headers (environment headers override existing ones)
-            if !rewriteResult.headers.isEmpty {
-                URLRewriter.applyHeaders(rewriteResult.headers, to: mutableRequest, overwrite: true)
-            }
-
-            TrafficStore.shared.add(record)
-
-            // Check for mocks first
-            if let mockResponse = MockEngine.shared.match(request: mutableRequest as URLRequest) {
-                self.handleMockResponse(mockResponse)
-                return
-            }
-
-            // Check for breakpoints - this will pause and wait for user action
-            if BreakpointEngine.shared.shouldPause(request: mutableRequest as URLRequest) {
-                // Pause the request and wait for user to resume/cancel
-                let result = await BreakpointEngine.shared.pause(request: mutableRequest as URLRequest)
-
-                if let modifiedRequest = result {
-                    // User resumed - use the (possibly modified) request
-                    // Update mutableRequest with any modifications
-                    if let newURL = modifiedRequest.url {
-                        mutableRequest.url = newURL
-                    }
-                    if let method = modifiedRequest.httpMethod {
-                        mutableRequest.httpMethod = method
-                    }
-                    mutableRequest.allHTTPHeaderFields = modifiedRequest.allHTTPHeaderFields
-                    mutableRequest.httpBody = modifiedRequest.httpBody
-                } else {
-                    // User cancelled - fail the request
-                    let cancelError = NSError(
-                        domain: NSURLErrorDomain,
-                        code: NSURLErrorCancelled,
-                        userInfo: [NSLocalizedDescriptionKey: "Request cancelled by breakpoint"]
-                    )
-
-                    // Update the traffic record to show as cancelled
-                    if let id = self.recordId {
-                        TrafficStore.shared.fail(id: id, error: cancelError)
-                    }
-
-                    self.client?.urlProtocol(self, didFailWithError: cancelError)
-                    return
-                }
-            }
-
-            // Check if we need to pause on response
-            if BreakpointEngine.shared.shouldPauseResponse(request: mutableRequest as URLRequest) {
-                self.shouldPauseOnResponse = true
-            }
-
-            // Start the actual request on the URL loading queue
-            self.dataTask = self.session.dataTask(with: mutableRequest as URLRequest)
-            self.dataTask?.resume()
+        // Тело приходит потоком, даже если приложение задало `httpBody`. Прочитать поток можно один раз,
+        // и чтение может ждать данных, поэтому поток загрузки не занимаем.
+        DispatchQueue.global(qos: .userInitiated).async {
+            var request = request
+            request.httpBody = Self.readAll(stream)
+            self.begin(request)
         }
     }
 
     public override func stopLoading() {
-        dataTask?.cancel()
-        dataTask = nil
+        let (task, delayed) = state.withLockUnchecked { state in
+            state.isStopped = true
+            defer {
+                state.task = nil
+                state.delayed = nil
+            }
+            return (state.task, state.delayed)
+        }
+        task?.cancel()
+        delayed?.cancel()
+
+        // Если итога ещё нет, приложение отменило запрос или его таймаут истёк раньше нашего
+        let timedOut = Date().timeIntervalSince(startedAt) >= request.timeoutInterval
+        record(.failure(URLError(timedOut ? .timedOut : .cancelled)))
     }
 
-    // MARK: - Mock Handling
+    // MARK: - Загрузка
 
-    private func handleMockResponse(_ mockResponse: MockResponse) {
-        // Simulate delay if specified
-        if let delay = mockResponse.delay, delay > 0 {
-            Thread.sleep(forTimeInterval: delay)
+    private func begin(_ original: URLRequest) {
+        let (request, environment) = EnvironmentRewriter.shared.apply(to: original)
+        addRecord(for: request, environment: environment)
+
+        guard let mock = MockMatcher.shared.match(request) else {
+            load(request)
+            return
         }
+        switch mock.action {
+        case .respond(let response):
+            after(response.delay ?? 0) { self.finish(with: response, rule: mock.ruleName) }
+        case .error(let error):
+            after(0) { self.fail(with: error.nsError, rule: mock.ruleName) }
+        case .delay(let seconds):
+            after(seconds) { self.load(request) }
+        case .passthrough:
+            load(request)
+        }
+    }
 
-        // Create HTTP response
+    private func load(_ request: URLRequest) {
+        let task = Self.session.dataTask(with: Self.markHandled(request))
+        task.delegate = self
+        let isStopped = state.withLockUnchecked { state in
+            if !state.isStopped { state.task = task }
+            return state.isStopped
+        }
+        if !isStopped { task.resume() }
+    }
+
+    private func after(_ delay: TimeInterval, _ block: @escaping () -> Void) {
+        let item = DispatchWorkItem(block: block)
+        let isStopped = state.withLockUnchecked { state in
+            if !state.isStopped { state.delayed = item }
+            return state.isStopped
+        }
+        guard !isStopped else { return }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + max(0, delay), execute: item)
+    }
+
+    private func finish(with mock: MockResponse, rule: String) {
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                url: url, statusCode: mock.statusCode, httpVersion: "HTTP/1.1", headerFields: mock.headers
+              ) else {
+            fail(with: URLError(.badServerResponse), rule: rule)
+            return
+        }
+        record(.success(ResponseData(from: response, body: mock.body)), mockName: rule)
+        deliver { `protocol`, client in
+            client.urlProtocol(`protocol`, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if let body = mock.body { client.urlProtocol(`protocol`, didLoad: body) }
+            client.urlProtocolDidFinishLoading(`protocol`)
+        }
+    }
+
+    private func fail(with error: Error, rule: String? = nil) {
+        record(.failure(error), mockName: rule)
+        deliver { $1.urlProtocol($0, didFailWithError: error) }
+    }
+
+    /// Ответы приложению отправляются на том же потоке, на котором началась загрузка: этого требует `URLProtocol`.
+    private func deliver(_ block: @escaping (NetCheckerURLProtocol, URLProtocolClient) -> Void) {
+        guard let clientRunLoop else { return }
+        CFRunLoopPerformBlock(clientRunLoop, clientMode.rawValue) {
+            guard let client = self.client, !self.state.withLockUnchecked({ $0.isStopped }) else { return }
+            block(self, client)
+        }
+        CFRunLoopWakeUp(clientRunLoop)
+    }
+
+    // MARK: - Запись
+
+    private func addRecord(for request: URLRequest, environment: String?) {
         guard let url = request.url else { return }
+        var data = RequestData(from: request)
+        if !configuration.captureRequestBody || data.bodySize > configuration.maxBodySizeToCapture {
+            data.body = nil
+        }
+        var metadata = TrafficMetadata(from: url)
+        metadata.environmentName = environment
 
-        let response = HTTPURLResponse(
-            url: url,
-            statusCode: mockResponse.statusCode,
-            httpVersion: "HTTP/1.1",
-            headerFields: mockResponse.headers
-        )!
+        let record = TrafficRecord(id: recordID, timestamp: startedAt, request: data, metadata: metadata)
+        onStore { $0.add(record) }
+    }
 
-        // Update record
-        if let id = recordId {
-            Task { @MainActor in
-                TrafficStore.shared.update(id: id) { record in
-                    record.complete(
-                        with: ResponseData(from: response, body: mockResponse.body, isFromCache: false)
-                    )
-                    record.markAsMocked()
+    private func record(_ result: Result<ResponseData, Error>, mockName: String? = nil) {
+        let isFirst = state.withLockUnchecked { state in
+            defer { state.isRecorded = true }
+            return !state.isRecorded
+        }
+        guard isFirst else { return }
+
+        let (id, date) = (recordID, Date())
+        let timings = metrics.map(RequestTimings.init(from:))
+        onStore { store in
+            store.update(id: id) { record in
+                record.metadata.mockName = mockName
+                switch result {
+                case .success(let response): record.complete(with: response, timings: timings, at: date)
+                case .failure(let error): record.fail(with: error, timings: timings, at: date)
                 }
             }
         }
+    }
 
-        // Deliver to client
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        if let body = mockResponse.body {
-            client?.urlProtocol(self, didLoad: body)
+    /// Очередь главного потока сохраняет порядок: запись сначала добавляется, потом обновляется
+    private func onStore(_ block: @escaping @MainActor (TrafficStore) -> Void) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { block(TrafficStore.shared) }
         }
-        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    // MARK: - Helpers
+
+    private static func markHandled(_ request: URLRequest) -> URLRequest {
+        guard let marked = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest else { return request }
+        URLProtocol.setProperty(true, forKey: handledKey, in: marked)
+        return marked as URLRequest
+    }
+
+    private static func readAll(_ stream: InputStream) -> Data {
+        stream.open()
+        defer { stream.close() }
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count > 0 else { return result }
+            result.append(buffer, count: count)
+        }
     }
 }
 
@@ -276,91 +267,43 @@ extension NetCheckerURLProtocol: URLSessionDataDelegate {
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        receivedResponse = response as? HTTPURLResponse
-        // If response breakpoint is pending, don't forward to client yet
-        if !shouldPauseOnResponse {
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        }
+        self.response = response as? HTTPURLResponse
+        deliver { $1.urlProtocol($0, didReceive: response, cacheStoragePolicy: .notAllowed) }
         completionHandler(.allow)
     }
 
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        receivedData.append(data)
-        // If response breakpoint is pending, accumulate data but don't forward yet
-        if !shouldPauseOnResponse {
-            client?.urlProtocol(self, didLoad: data)
+        bodySize += Int64(data.count)
+        if configuration.captureResponseBody, bodySize <= configuration.maxBodySizeToCapture {
+            body.append(data)
+        } else {
+            body = Data()
         }
+        deliver { $1.urlProtocol($0, didLoad: data) }
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        self.metrics = metrics.transactionMetrics.last
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error = error {
-            // Update record with error
-            if let id = recordId {
-                Task { @MainActor in
-                    TrafficStore.shared.fail(id: id, error: error)
-                }
-            }
-            client?.urlProtocol(self, didFailWithError: error)
-        } else if shouldPauseOnResponse {
-            // Response breakpoint: pause before delivering response to client
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-
-                let result = await BreakpointEngine.shared.pause(request: self.request, phase: .response)
-
-                if result != nil {
-                    // User resumed — deliver the held response to client
-                    if let response = self.receivedResponse {
-                        self.client?.urlProtocol(self, didReceive: response as URLResponse, cacheStoragePolicy: .notAllowed)
-                    }
-                    if !self.receivedData.isEmpty {
-                        self.client?.urlProtocol(self, didLoad: self.receivedData)
-                    }
-                    self.client?.urlProtocolDidFinishLoading(self)
-
-                    // Update traffic record
-                    if let id = self.recordId, let response = self.receivedResponse {
-                        let config = Self.configSnapshot
-                        let body = config.captureResponseBody ? self.receivedData : nil
-                        TrafficStore.shared.complete(
-                            id: id,
-                            response: ResponseData(from: response, body: body),
-                            timings: nil
-                        )
-                    }
-                } else {
-                    // User cancelled — deliver error instead
-                    let cancelError = NSError(
-                        domain: NSURLErrorDomain,
-                        code: NSURLErrorCancelled,
-                        userInfo: [NSLocalizedDescriptionKey: "Response cancelled by breakpoint"]
-                    )
-                    if let id = self.recordId {
-                        TrafficStore.shared.fail(id: id, error: cancelError)
-                    }
-                    self.client?.urlProtocol(self, didFailWithError: cancelError)
-                }
-            }
-        } else {
-            // Update record with response
-            if let id = recordId, let response = receivedResponse {
-                // Use thread-safe config snapshot
-                let config = Self.configSnapshot
-                let body = config.captureResponseBody ? receivedData : nil
-
-                // Timings are handled via URLSessionTaskDelegate didFinishCollecting metrics
-                let timings: RequestTimings? = nil
-
-                Task { @MainActor in
-                    TrafficStore.shared.complete(
-                        id: id,
-                        response: ResponseData(from: response, body: body),
-                        timings: timings
-                    )
-                }
-            }
-            client?.urlProtocolDidFinishLoading(self)
+        if let error {
+            fail(with: error)
+            return
         }
+        guard let response else {
+            fail(with: URLError(.badServerResponse))
+            return
+        }
+        let isCaptured = configuration.captureResponseBody && bodySize <= configuration.maxBodySizeToCapture
+        var data = ResponseData(
+            from: response,
+            body: isCaptured ? body : nil,
+            isFromCache: metrics?.resourceFetchType == .localCache
+        )
+        data.bodySize = bodySize
+        record(.success(data))
+        deliver { $1.urlProtocolDidFinishLoading($0) }
     }
 
     public func urlSession(
@@ -370,101 +313,40 @@ extension NetCheckerURLProtocol: URLSessionDataDelegate {
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        // Record redirect
-        if let id = recordId,
-           let fromURL = task.currentRequest?.url,
-           let toURL = request.url {
+        if let fromURL = response.url, let toURL = request.url {
             let hop = RedirectHop(
                 fromURL: fromURL,
                 toURL: toURL,
                 statusCode: response.statusCode,
                 headers: response.allHeaderFields as? [String: String] ?? [:]
             )
-
-            Task { @MainActor in
-                TrafficStore.shared.update(id: id) { record in
-                    record.addRedirect(hop)
-                }
-            }
+            let id = recordID
+            onStore { $0.update(id: id) { $0.redirects.append(hop) } }
         }
-
-        // Allow redirect
-        completionHandler(request)
+        completionHandler(Self.markHandled(request))
     }
 
-    public func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        // Handle SSL trust based on configuration (thread-safe)
-        let config = Self.configSnapshot.ssl
-
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let serverTrust = challenge.protectionSpace.serverTrust else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-
-        let host = challenge.protectionSpace.host
-
-        switch config.trustMode {
-        case .strict:
-            completionHandler(.performDefaultHandling, nil)
-
-        case .allowSelfSigned(let hosts):
-            if hosts.contains(host.lowercased()) {
-                completionHandler(.useCredential, URLCredential(trust: serverTrust))
-            } else {
-                completionHandler(.performDefaultHandling, nil)
-            }
-
-        case .allowExpired(let hosts):
-            if hosts.contains(host.lowercased()) {
-                completionHandler(.useCredential, URLCredential(trust: serverTrust))
-            } else {
-                completionHandler(.performDefaultHandling, nil)
-            }
-
-        case .allowInvalidHost(let hosts):
-            if hosts.contains(host.lowercased()) {
-                completionHandler(.useCredential, URLCredential(trust: serverTrust))
-            } else {
-                completionHandler(.performDefaultHandling, nil)
-            }
-
-        case .allowAll(let understood):
-            if understood {
-                completionHandler(.useCredential, URLCredential(trust: serverTrust))
-            } else {
-                completionHandler(.performDefaultHandling, nil)
-            }
-
-        case .allowProxy(let proxyHosts):
-            if proxyHosts.contains(host.lowercased()) {
-                completionHandler(.useCredential, URLCredential(trust: serverTrust))
-            } else {
-                completionHandler(.performDefaultHandling, nil)
-            }
-
-        case .custom(let handler):
-            if handler(serverTrust, host) {
-                completionHandler(.useCredential, URLCredential(trust: serverTrust))
-            } else {
-                completionHandler(.cancelAuthenticationChallenge, nil)
-            }
-        }
-    }
-}
-
-// MARK: - URLSessionTaskDelegate
-
-extension NetCheckerURLProtocol: URLSessionTaskDelegate {
     public func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
-        didFinishCollecting metrics: URLSessionTaskMetrics
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        // Metrics are handled in didCompleteWithError
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = space.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        if EnvironmentRewriter.shared.trustsAnyCertificate(of: space.host) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        // Режим мог измениться после старта запроса, поэтому берём текущий
+        let mode = Self.shared.withLock { $0.configuration.ssl.trustMode }
+        switch mode.decision(for: space.host, trust: trust) {
+        case true?: completionHandler(.useCredential, URLCredential(trust: trust))
+        case false?: completionHandler(.cancelAuthenticationChallenge, nil)
+        case nil: completionHandler(.performDefaultHandling, nil)
+        }
     }
 }

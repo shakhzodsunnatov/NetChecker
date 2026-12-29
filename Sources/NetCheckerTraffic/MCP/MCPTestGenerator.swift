@@ -26,8 +26,7 @@ public enum MCPTestGenerator {
             let mockResponse = MockResponse(
                 statusCode: response.statusCode,
                 headers: response.headers,
-                body: response.body,
-                delay: 0
+                body: response.body
             )
 
             let rule = MockRule(
@@ -80,6 +79,7 @@ public enum MCPTestGenerator {
                 super.setUp()
                 TrafficInterceptor.shared.start()
                 MockEngine.shared.clearRules()
+                MockEngine.shared.isEnabled = true
             }
 
             override func tearDown() {
@@ -147,42 +147,6 @@ public enum MCPTestGenerator {
         """
 
         return code
-    }
-
-    // MARK: - Экспорт потока
-
-    /// Формат экспорта потока
-    public enum FlowExportFormat: String, CaseIterable, Sendable {
-        /// JSON с MockRules
-        case mockRules
-
-        /// Swift тест-код
-        case testCode
-
-        /// HAR (переиспользует существующий форматтер)
-        case har
-    }
-
-    /// Экспортировать поток в указанном формате
-    @MainActor
-    public static func exportFlow(
-        _ flow: MCPFlow,
-        format: FlowExportFormat
-    ) -> Data? {
-        switch format {
-        case .mockRules:
-            let rules = generateMockRules(from: flow)
-            return try? JSONEncoder().encode(rules)
-
-        case .testCode:
-            let code = generateTestCode(from: flow)
-            return code.data(using: .utf8)
-
-        case .har:
-            let store = TrafficStore.shared
-            let records = flow.entries.compactMap { store.record(for: $0.id) }
-            return HARFormatter.format(records: records)
-        }
     }
 
     // MARK: - Private Helpers

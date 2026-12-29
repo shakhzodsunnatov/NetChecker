@@ -6,7 +6,6 @@ public enum TrafficRecordState: Codable, Sendable, Hashable {
     case completed
     case failed(TrafficError)
     case cancelled
-    case mocked
 
     public var displayName: String {
         switch self {
@@ -14,26 +13,6 @@ public enum TrafficRecordState: Codable, Sendable, Hashable {
         case .completed: return "Completed"
         case .failed: return "Failed"
         case .cancelled: return "Cancelled"
-        case .mocked: return "Mocked"
-        }
-    }
-
-    public var systemImage: String {
-        switch self {
-        case .pending: return "clock"
-        case .completed: return "checkmark.circle"
-        case .failed: return "xmark.circle"
-        case .cancelled: return "nosign"
-        case .mocked: return "theatermasks"
-        }
-    }
-
-    public var isFinished: Bool {
-        switch self {
-        case .pending:
-            return false
-        case .completed, .failed, .cancelled, .mocked:
-            return true
         }
     }
 }
@@ -64,13 +43,10 @@ public struct TrafficRecord: Codable, Sendable, Identifiable, Hashable {
     /// Данные ответа (nil если pending/failed)
     public var response: ResponseData?
 
-    // MARK: - Timing & Security
+    // MARK: - Timing
 
     /// Детальные тайминги
     public var timings: RequestTimings?
-
-    /// Информация о безопасности
-    public var security: SecurityInfo?
 
     // MARK: - Error & Metadata
 
@@ -93,7 +69,6 @@ public struct TrafficRecord: Codable, Sendable, Identifiable, Hashable {
         request: RequestData,
         response: ResponseData? = nil,
         timings: RequestTimings? = nil,
-        security: SecurityInfo? = nil,
         error: TrafficError? = nil,
         metadata: TrafficMetadata? = nil,
         redirects: [RedirectHop] = []
@@ -105,7 +80,6 @@ public struct TrafficRecord: Codable, Sendable, Identifiable, Hashable {
         self.request = request
         self.response = response
         self.timings = timings
-        self.security = security
         self.error = error
         self.metadata = metadata ?? TrafficMetadata(from: request.url)
         self.redirects = redirects
@@ -113,17 +87,7 @@ public struct TrafficRecord: Codable, Sendable, Identifiable, Hashable {
 
     /// Создать из URLRequest
     public init(from urlRequest: URLRequest) {
-        self.id = UUID()
-        self.timestamp = Date()
-        self.duration = 0
-        self.state = .pending
-        self.request = RequestData(from: urlRequest)
-        self.response = nil
-        self.timings = nil
-        self.security = nil
-        self.error = nil
-        self.metadata = TrafficMetadata(from: urlRequest.url ?? URL(string: "about:blank")!)
-        self.redirects = []
+        self.init(request: RequestData(from: urlRequest))
     }
 
     // MARK: - Computed Properties
@@ -158,23 +122,25 @@ public struct TrafficRecord: Codable, Sendable, Identifiable, Hashable {
         metadata.path
     }
 
-    /// Является ли запрос успешным
+    /// Ответ получен (или подставлен моком) и он успешный
     public var isSuccess: Bool {
-        if case .completed = state {
-            return response?.isSuccess ?? false
-        }
-        return false
+        response?.statusCategory == .success
     }
 
-    /// Является ли запрос ошибкой
+    /// Сетевая ошибка или ответ 4xx/5xx
     public var isError: Bool {
         if case .failed = state { return true }
         return response?.isError ?? false
     }
 
+    /// Ответ или ошибку подставил мок
+    public var isMocked: Bool {
+        metadata.mockName != nil
+    }
+
     /// Форматированная длительность
     public var formattedDuration: String {
-        formatDuration(duration)
+        state == .pending ? "…" : DurationFormatter.format(duration)
     }
 
     /// Размер запроса
@@ -187,88 +153,26 @@ public struct TrafficRecord: Codable, Sendable, Identifiable, Hashable {
         response?.bodySize ?? 0
     }
 
-    /// Общий размер
-    public var totalSize: Int64 {
-        requestSize + responseSize
-    }
-
-    /// Форматированный размер ответа
-    public var formattedResponseSize: String {
-        ByteCountFormatter.string(fromByteCount: responseSize, countStyle: .file)
-    }
-
-    /// Composite ID that includes state for SwiftUI diffing
-    /// This ensures the row updates when the record state changes
-    public var compositeId: String {
-        "\(id.uuidString)-\(state.displayName)-\(statusCode ?? 0)"
-    }
-
-    /// Краткое описание для списка
-    public var shortDescription: String {
-        "\(method.rawValue) \(path)"
-    }
-
-    /// Полное описание
-    public var fullDescription: String {
-        var desc = "\(method.rawValue) \(url.absoluteString)"
-        if let status = statusCode {
-            desc += " → \(status)"
-        }
-        desc += " (\(formattedDuration))"
-        return desc
-    }
-
     // MARK: - Mutating Methods
 
     /// Завершить запрос с ответом
-    public mutating func complete(
-        with response: ResponseData,
-        timings: RequestTimings? = nil,
-        security: SecurityInfo? = nil
-    ) {
+    public mutating func complete(with response: ResponseData, timings: RequestTimings? = nil, at date: Date = Date()) {
         self.response = response
         self.timings = timings
-        self.security = security
-        self.duration = Date().timeIntervalSince(timestamp)
+        self.duration = date.timeIntervalSince(timestamp)
         self.state = .completed
     }
 
-    /// Пометить как неудавшийся
-    public mutating func fail(with error: Error) {
-        self.error = TrafficError(from: error)
-        self.duration = Date().timeIntervalSince(timestamp)
-        self.state = .failed(self.error!)
-    }
-
-    /// Пометить как отмененный
-    public mutating func cancel() {
-        self.duration = Date().timeIntervalSince(timestamp)
-        self.state = .cancelled
-    }
-
-    /// Пометить как мок
-    public mutating func markAsMocked() {
-        self.state = .mocked
-    }
-
-    /// Добавить редирект
-    public mutating func addRedirect(_ hop: RedirectHop) {
-        redirects.append(hop)
-    }
-
-    // MARK: - Private
-
-    private func formatDuration(_ duration: TimeInterval) -> String {
-        if duration < 0.001 {
-            return "<1 ms"
-        } else if duration < 1 {
-            return String(format: "%.0f ms", duration * 1000)
-        } else if duration < 60 {
-            return String(format: "%.2f s", duration)
+    /// Пометить как неудавшийся. Отмена запроса самим приложением ошибкой не считается.
+    public mutating func fail(with error: Error, timings: RequestTimings? = nil, at date: Date = Date()) {
+        let trafficError = TrafficError(from: error)
+        self.timings = timings
+        self.duration = date.timeIntervalSince(timestamp)
+        if trafficError.category == .cancelled {
+            self.state = .cancelled
         } else {
-            let minutes = Int(duration / 60)
-            let seconds = duration.truncatingRemainder(dividingBy: 60)
-            return String(format: "%d min %.0f s", minutes, seconds)
+            self.error = trafficError
+            self.state = .failed(trafficError)
         }
     }
 }
@@ -276,19 +180,13 @@ public struct TrafficRecord: Codable, Sendable, Identifiable, Hashable {
 // MARK: - Hashable
 
 extension TrafficRecord {
+    /// Сравнивается и состояние: иначе SwiftUI не перерисует строку, когда придёт ответ
     public static func == (lhs: TrafficRecord, rhs: TrafficRecord) -> Bool {
-        lhs.id == rhs.id
+        lhs.id == rhs.id && lhs.state == rhs.state && lhs.duration == rhs.duration
+            && lhs.redirects.count == rhs.redirects.count
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(id)
-    }
-}
-
-// MARK: - Comparable by Timestamp
-
-extension TrafficRecord: Comparable {
-    public static func < (lhs: TrafficRecord, rhs: TrafficRecord) -> Bool {
-        lhs.timestamp < rhs.timestamp
     }
 }

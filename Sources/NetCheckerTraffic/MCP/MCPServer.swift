@@ -32,116 +32,89 @@ public final class MCPServer: ObservableObject {
     // MARK: - Private Properties
 
     private var listener: NWListener?
+    private var configuration = MCPConfiguration()
     private let router = MCPRouter()
-    private let listenerQueue = DispatchQueue(
-        label: "com.netchecker.mcp.listener",
-        qos: .utility
-    )
-
-    // MARK: - Initialization
+    private let queue = DispatchQueue(label: "com.netchecker.mcp", qos: .utility)
 
     private init() {}
 
     // MARK: - Public Methods
 
-    /// URL для подключения с Mac (Wi-Fi IP устройства)
+    /// Адрес сервера в локальной сети
     public var connectionURL: String {
         "http://\(deviceIP):\(port)"
     }
 
-    /// Запустить MCP-сервер на указанном порту
-    public func start(port: UInt16 = 9876) {
-        guard !isRunning else {
-            print("[NetChecker MCP] Сервер уже запущен на порту \(self.port)")
+    /// Запустить сервер
+    public func start(configuration: MCPConfiguration = MCPConfiguration()) {
+        guard listener == nil else { return }
+        self.configuration = configuration
+        port = configuration.port
+        deviceIP = Self.detectWiFiIP()
+        lastError = nil
+
+        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+            lastError = "Invalid port \(port)"
             return
         }
-
-        self.port = port
-        self.deviceIP = Self.detectWiFiIP()
-
         do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-
-            listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
-
-            listener?.stateUpdateHandler = { [weak self] state in
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            let listener = try NWListener(using: parameters, on: endpointPort)
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
                 Task { @MainActor in
-                    self?.handleListenerState(state)
+                    // Состояние старого listener не должно влиять на новый
+                    guard let self, let listener, self.listener === listener else { return }
+                    self.handleListenerState(state)
                 }
             }
-
-            listener?.newConnectionHandler = { [weak self] connection in
-                Task { @MainActor in
-                    self?.handleNewConnection(connection)
-                }
+            let limit = configuration.maxPayloadSize
+            listener.newConnectionHandler = { [weak self] connection in
+                self?.accept(connection, maxBodySize: limit)
             }
-
-            listener?.start(queue: listenerQueue)
+            self.listener = listener
+            listener.start(queue: queue)
         } catch {
-            lastError = "Не удалось запустить: \(error.localizedDescription)"
-            print("[NetChecker MCP] Ошибка запуска: \(error)")
+            lastError = error.localizedDescription
         }
     }
 
-    /// Остановить MCP-сервер
+    /// Остановить сервер, в том числе ещё не успевший запуститься
     public func stop() {
-        guard isRunning else { return }
-
         listener?.cancel()
         listener = nil
         isRunning = false
         activeConnections = 0
-        print("[NetChecker MCP] Сервер остановлен")
     }
 
-    /// Сбросить счётчик запросов
-    public func resetStats() {
-        requestCount = 0
-        lastError = nil
-    }
+    // MARK: - Соединения
 
-    // MARK: - Connection Handling
-
-    /// Обработка изменения состояния listener
     private func handleListenerState(_ state: NWListener.State) {
         switch state {
         case .ready:
             isRunning = true
-            lastError = nil
-            printConnectionInfo()
-
+            print("[NetChecker MCP] Listening on \(connectionURL). Set NETCHECKER_URL to this address in .mcp.json")
+        case .waiting(let error):
+            lastError = error.localizedDescription
         case .failed(let error):
-            isRunning = false
-            lastError = "Ошибка: \(error.localizedDescription)"
-            print("[NetChecker MCP] Ошибка: \(error)")
-            // Попытка перезапуска через 2 секунды
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if !self.isRunning {
-                    self.start(port: self.port)
-                }
-            }
-
-        case .cancelled:
-            isRunning = false
-
+            // Порт занят или сеть пропала. Повторный запуск — за пользователем: переключатель на экране MCP.
+            stop()
+            lastError = error.localizedDescription
         default:
             break
         }
     }
 
-    /// Обработка нового подключения
-    private nonisolated func handleNewConnection(_ connection: NWConnection) {
-        Task { @MainActor in
-            self.activeConnections += 1
-        }
-
+    private nonisolated func accept(_ connection: NWConnection, maxBodySize: Int) {
+        Task { @MainActor in self.activeConnections += 1 }
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                self?.receiveData(on: connection)
-            case .failed, .cancelled:
+                self?.receive(on: connection, buffer: Data(), maxBodySize: maxBodySize)
+            case .failed:
+                connection.cancel()
+            case .cancelled:
+                connection.stateUpdateHandler = nil
                 Task { @MainActor in
                     guard let self else { return }
                     self.activeConnections = max(0, self.activeConnections - 1)
@@ -150,78 +123,62 @@ public final class MCPServer: ObservableObject {
                 break
             }
         }
-
-        connection.start(queue: listenerQueue)
+        connection.start(queue: queue)
     }
 
-    /// Чтение данных из подключения
-    private nonisolated func receiveData(on connection: NWConnection) {
-        connection.receive(
-            minimumIncompleteLength: 1,
-            maximumLength: 1024 * 1024 // 1 MB chunk
-        ) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
-
-            if let error = error {
-                Task { @MainActor in
-                    self.lastError = "Ошибка чтения: \(error.localizedDescription)"
-                }
+    /// Запрос может прийти несколькими частями, поэтому они накапливаются, пока запрос не соберётся целиком
+    private nonisolated func receive(on connection: NWConnection, buffer: Data, maxBodySize: Int) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self, error == nil else {
                 connection.cancel()
                 return
             }
+            var buffer = buffer
+            if let data { buffer.append(data) }
 
-            if let data = data, !data.isEmpty {
-                self.processReceivedData(data, on: connection)
-            }
-
-            if isComplete {
-                connection.cancel()
+            switch MCPRequestParser.parse(buffer, maxBodySize: maxBodySize) {
+            case .complete(let request):
+                Task { @MainActor in
+                    self.requestCount += 1
+                    self.send(await self.respond(to: request), on: connection)
+                }
+            case .invalid(let response):
+                self.send(response, on: connection)
+            case .incomplete where isComplete:
+                self.send(.error("Incomplete HTTP request"), on: connection)
+            case .incomplete:
+                self.receive(on: connection, buffer: buffer, maxBodySize: maxBodySize)
             }
         }
     }
 
-    /// Обработка полученных данных
-    private nonisolated func processReceivedData(_ data: Data, on connection: NWConnection) {
-        guard let request = MCPRequestParser.parse(data) else {
-            let response = MCPHTTPResponse.error("Malformed HTTP request")
-            self.sendResponse(response, on: connection)
-            return
-        }
-
-        // Обработка запроса на MainActor (для доступа к TrafficStore)
-        Task { @MainActor in
-            let response = await self.router.handle(request)
-            self.requestCount += 1
-            self.sendResponse(response, on: connection)
-        }
+    private func respond(to request: MCPHTTPRequest) async -> MCPHTTPResponse {
+        if let refusal = Self.refusal(for: request, token: configuration.token) { return refusal }
+        return await router.handle(request)
     }
 
-    /// Отправка ответа клиенту
-    private nonisolated func sendResponse(_ response: MCPHTTPResponse, on connection: NWConnection) {
-        let data = response.serialize()
-
-        connection.send(
-            content: data,
-            completion: .contentProcessed { _ in
-                connection.cancel()
-            }
-        )
+    /// Сервер умеет выполнять запросы от имени приложения, поэтому сайтам, открытым в браузере той же сети,
+    /// доступ к нему закрыт
+    static func refusal(for request: MCPHTTPRequest, token: String?) -> MCPHTTPResponse? {
+        guard request.headers["origin"] == nil else {
+            return .error("Requests from web pages are not allowed", statusCode: 403)
+        }
+        // Сайт может направить на это устройство собственный домен, тогда заголовка Origin не будет
+        let host = URLComponents(string: "http://" + (request.headers["host"] ?? "localhost"))?.host ?? ""
+        let isAddress = !host.contains { $0.isLetter } || host.contains(":")
+        guard isAddress || host == "localhost" || host.hasSuffix(".local") else {
+            return .error("Unknown host \(host)", statusCode: 403)
+        }
+        if let token, request.headers["authorization"] != "Bearer \(token)" {
+            return .error("Missing or wrong token", statusCode: 401)
+        }
+        return nil
     }
 
-    // MARK: - Console Output
-
-    /// Вывести информацию о подключении в консоль Xcode
-    private func printConnectionInfo() {
-        print("")
-        print("┌──────────────────────────────────────────────────")
-        print("│ [NetChecker MCP] Сервер запущен!")
-        print("│")
-        print("│ \(connectionURL)")
-        print("│")
-        print("│ Claude Code / Cursor .mcp.json:")
-        print("│ \"NETCHECKER_URL\": \"\(connectionURL)\"")
-        print("└──────────────────────────────────────────────────")
-        print("")
+    private nonisolated func send(_ response: MCPHTTPResponse, on connection: NWConnection) {
+        connection.send(content: response.serialize(), completion: .contentProcessed { _ in
+            connection.cancel()
+        })
     }
 
     // MARK: - Wi-Fi IP
