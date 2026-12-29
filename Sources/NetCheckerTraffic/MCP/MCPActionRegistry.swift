@@ -56,22 +56,11 @@ public final class MCPActionRegistry: ObservableObject {
     /// Зарегистрировать одно действие
     public func register(_ action: MCPAction) {
         actions[action.tag] = action
-        print("[NetChecker MCP] Триггер зарегистрирован: \(action.tag) — \(action.name)")
     }
 
     /// Зарегистрировать несколько действий
     public func register(_ newActions: [MCPAction]) {
         for action in newActions { register(action) }
-    }
-
-    /// Удалить действие
-    public func unregister(tag: String) {
-        actions.removeValue(forKey: tag)
-    }
-
-    /// Удалить все действия
-    public func unregisterAll() {
-        actions.removeAll()
     }
 }
 

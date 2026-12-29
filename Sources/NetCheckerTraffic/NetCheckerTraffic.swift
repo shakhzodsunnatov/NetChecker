@@ -1,31 +1,16 @@
-/// NetCheckerTraffic — HTTP/HTTPS Traffic Interception Module
+/// Ядро NetChecker: перехват и хранение трафика, моки, серверы, фиче-флаги, MCP-сервер.
 ///
-/// Перехват и анализ сетевого трафика iOS-приложений.
-///
-/// ## Быстрый старт
+/// Приложению обычно нужен модуль `NetCheckerTraffic` — он включает это ядро и интерфейс:
 /// ```swift
-/// // В AppDelegate или @main App:
-/// TrafficInterceptor.shared.start()
+/// import NetCheckerTraffic
 ///
-/// // Готово! Все запросы перехватываются.
-/// // Shake gesture → открывается TrafficListView
+/// @main
+/// struct MyApp: App {
+///     init() {
+///         NetChecker.start()
+///     }
+/// }
 /// ```
-///
-/// ## Основные возможности
-/// - Перехват ВСЕХ HTTP/HTTPS запросов (URLSession, Alamofire, Moya)
-/// - Детальный просмотр request/response (headers, body, timing)
-/// - JSON/XML подсветка и форматирование
-/// - Фильтрация по хосту, методу, статус-коду
-/// - Waterfall timeline (как в Chrome DevTools)
-/// - Экспорт запроса как cURL / HAR / Share
-/// - Mock-ответы для тестирования
-/// - Breakpoints — пауза и модификация запроса
-/// - SSL Certificate Inspector
-/// - Environment Switching (prod/staging/dev)
-
-import Foundation
-
-// MARK: - Re-export Models
 
 @_exported import struct Foundation.URL
 @_exported import struct Foundation.Data

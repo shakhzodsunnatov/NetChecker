@@ -156,7 +156,6 @@ public final class MCPFlowTracker: ObservableObject {
         activeFlows.append(flow)
         flowsById[id] = activeFlows.count - 1
 
-        print("[NetChecker MCP] Поток начат: \(name) (\(id))")
         return flow
     }
 
@@ -209,7 +208,6 @@ public final class MCPFlowTracker: ObservableObject {
         }
         completedFlows.append(flow)
 
-        print("[NetChecker MCP] Поток завершён: \(flow.name) (\(flow.entries.count) записей, \(flow.violations.count) нарушений)")
         return flow
     }
 

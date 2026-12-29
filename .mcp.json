@@ -3,7 +3,7 @@
     "netchecker": {
       "command": "node",
       "args": [
-        "/Users/shakhzod/Documents/GitHub/NetChecker/netchecker-mcp.js"
+        "${CLAUDE_PROJECT_DIR:-.}/netchecker-mcp.js"
       ],
       "env": {
         "NETCHECKER_URL": "http://10.10.20.47:9876"

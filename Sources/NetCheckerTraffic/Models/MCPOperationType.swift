@@ -108,21 +108,6 @@ public enum MCPOperationType: String, Codable, Sendable, CaseIterable, Hashable 
         }
     }
 
-    /// Цвет для UI (имя системного цвета)
-    public var colorName: String {
-        switch self {
-        case .apiCall, .webhookReceived: return "blue"
-        case .fileRead, .fileWrite, .fileDelete: return "orange"
-        case .codeGeneration, .codeRefactor, .codeFix: return "purple"
-        case .testExecution, .testAssertion: return "green"
-        case .buildStart, .buildComplete: return "teal"
-        case .buildError: return "red"
-        case .commandExecution: return "gray"
-        case .schemaValidation: return "yellow"
-        case .custom: return "secondary"
-        }
-    }
-
     /// Является ли операция сетевой
     public var isNetworkRelated: Bool {
         switch self {
@@ -153,16 +138,6 @@ public enum MCPSeverity: String, Codable, Sendable, Hashable, Comparable {
         case .warning: return "exclamationmark.triangle"
         case .error: return "xmark.circle"
         case .critical: return "exclamationmark.octagon"
-        }
-    }
-
-    public var colorName: String {
-        switch self {
-        case .debug: return "gray"
-        case .info: return "blue"
-        case .warning: return "orange"
-        case .error: return "red"
-        case .critical: return "red"
         }
     }
 

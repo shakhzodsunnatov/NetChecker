@@ -1,157 +1,77 @@
 import Foundation
 import ObjectiveC
 
-/// Swizzler для URLSessionConfiguration
-public final class SessionSwizzler {
-    // MARK: - Singleton
+/// Добавляет `NetCheckerURLProtocol` во все `URLSessionConfiguration` приложения
+@MainActor
+final class SessionSwizzler {
+    static let shared = SessionSwizzler()
 
-    public static let shared = SessionSwizzler()
+    private var isActive = false
 
-    // MARK: - State
-
-    private var isSwizzled = false
-    private let swizzleLock = NSLock()
-
-    // MARK: - Public Methods
-
-    /// Активировать swizzling
-    public func activate() {
-        swizzleLock.lock()
-        defer { swizzleLock.unlock() }
-
-        guard !isSwizzled else { return }
-
-        swizzleProtocolClasses()
-        isSwizzled = true
+    func activate() {
+        guard !isActive else { return }
+        exchangeImplementations()
+        isActive = true
     }
 
-    /// Деактивировать swizzling
-    public func deactivate() {
-        swizzleLock.lock()
-        defer { swizzleLock.unlock() }
-
-        guard isSwizzled else { return }
-
-        unswizzleProtocolClasses()
-        isSwizzled = false
+    func deactivate() {
+        guard isActive else { return }
+        // Повторный обмен возвращает исходные реализации
+        exchangeImplementations()
+        isActive = false
     }
 
-    // MARK: - Private Methods
-
-    private func swizzleProtocolClasses() {
-        // Swizzle URLSessionConfiguration.default
-        swizzleClassPropertyGetter(
-            originalSelector: #selector(getter: URLSessionConfiguration.default),
-            swizzledSelector: #selector(getter: URLSessionConfiguration.nc_swizzled_default)
+    private func exchangeImplementations() {
+        let type = URLSessionConfiguration.self
+        exchange(
+            class_getClassMethod(type, #selector(getter: URLSessionConfiguration.default)),
+            class_getClassMethod(type, #selector(getter: URLSessionConfiguration.nc_swizzled_default))
         )
-
-        // Swizzle URLSessionConfiguration.ephemeral
-        swizzleClassPropertyGetter(
-            originalSelector: #selector(getter: URLSessionConfiguration.ephemeral),
-            swizzledSelector: #selector(getter: URLSessionConfiguration.nc_swizzled_ephemeral)
+        exchange(
+            class_getClassMethod(type, #selector(getter: URLSessionConfiguration.ephemeral)),
+            class_getClassMethod(type, #selector(getter: URLSessionConfiguration.nc_swizzled_ephemeral))
         )
-
-        // Swizzle protocolClasses property
-        swizzleInstanceProperty()
+        exchange(
+            class_getInstanceMethod(type, #selector(getter: URLSessionConfiguration.protocolClasses)),
+            class_getInstanceMethod(type, #selector(getter: URLSessionConfiguration.nc_swizzled_protocolClasses))
+        )
     }
 
-    private func unswizzleProtocolClasses() {
-        // Unswizzle by swizzling again (swaps back)
-        swizzleClassPropertyGetter(
-            originalSelector: #selector(getter: URLSessionConfiguration.default),
-            swizzledSelector: #selector(getter: URLSessionConfiguration.nc_swizzled_default)
-        )
-
-        swizzleClassPropertyGetter(
-            originalSelector: #selector(getter: URLSessionConfiguration.ephemeral),
-            swizzledSelector: #selector(getter: URLSessionConfiguration.nc_swizzled_ephemeral)
-        )
-
-        swizzleInstanceProperty()
-    }
-
-    private func swizzleClassPropertyGetter(
-        originalSelector: Selector,
-        swizzledSelector: Selector
-    ) {
-        guard let metaClass = object_getClass(URLSessionConfiguration.self),
-              let originalMethod = class_getClassMethod(URLSessionConfiguration.self, originalSelector),
-              let swizzledMethod = class_getClassMethod(URLSessionConfiguration.self, swizzledSelector) else {
-            return
-        }
-
-        method_exchangeImplementations(originalMethod, swizzledMethod)
-    }
-
-    private func swizzleInstanceProperty() {
-        let originalSelector = #selector(getter: URLSessionConfiguration.protocolClasses)
-        let swizzledSelector = #selector(getter: URLSessionConfiguration.nc_swizzled_protocolClasses)
-
-        guard let originalMethod = class_getInstanceMethod(URLSessionConfiguration.self, originalSelector),
-              let swizzledMethod = class_getInstanceMethod(URLSessionConfiguration.self, swizzledSelector) else {
-            return
-        }
-
-        method_exchangeImplementations(originalMethod, swizzledMethod)
+    private func exchange(_ original: Method?, _ replacement: Method?) {
+        guard let original, let replacement else { return }
+        method_exchangeImplementations(original, replacement)
     }
 }
 
-// MARK: - URLSessionConfiguration Extension
+// MARK: - URLSessionConfiguration
 
 extension URLSessionConfiguration {
+    // После обмена реализациями эти свойства вызывают исходный код Apple, а не сами себя.
+
     @objc dynamic class var nc_swizzled_default: URLSessionConfiguration {
-        // After swizzling, this actually calls the original 'default' getter
-        let config = Self.nc_swizzled_default
-        config.injectNetCheckerProtocol()
-        return config
+        let configuration = Self.nc_swizzled_default
+        configuration.addNetCheckerProtocol()
+        return configuration
     }
 
     @objc dynamic class var nc_swizzled_ephemeral: URLSessionConfiguration {
-        // After swizzling, this actually calls the original 'ephemeral' getter
-        let config = Self.nc_swizzled_ephemeral
-        config.injectNetCheckerProtocol()
-        return config
+        let configuration = Self.nc_swizzled_ephemeral
+        configuration.addNetCheckerProtocol()
+        return configuration
     }
 
     @objc dynamic var nc_swizzled_protocolClasses: [AnyClass]? {
-        // After swizzling, this actually calls the original getter
-        let classes = self.nc_swizzled_protocolClasses
-        return injectProtocol(into: classes)
+        Self.withNetCheckerProtocol(self.nc_swizzled_protocolClasses)
     }
 
-    private func injectNetCheckerProtocol() {
-        var protocols = protocolClasses ?? []
-        if !protocols.contains(where: { $0 == NetCheckerURLProtocol.self }) {
-            protocols.insert(NetCheckerURLProtocol.self, at: 0)
-            protocolClasses = protocols
-        }
+    private static func withNetCheckerProtocol(_ classes: [AnyClass]?) -> [AnyClass] {
+        let classes = classes ?? []
+        guard !classes.contains(where: { $0 == NetCheckerURLProtocol.self }) else { return classes }
+        return [NetCheckerURLProtocol.self] + classes
     }
 
-    private func injectProtocol(into classes: [AnyClass]?) -> [AnyClass]? {
-        var protocols = classes ?? []
-        if !protocols.contains(where: { $0 == NetCheckerURLProtocol.self }) {
-            protocols.insert(NetCheckerURLProtocol.self, at: 0)
-        }
-        return protocols
-    }
-}
-
-// MARK: - Manual Injection
-
-public extension URLSessionConfiguration {
-    /// Ручное добавление NetChecker протокола в конфигурацию
-    func addNetCheckerProtocol() {
-        var protocols = protocolClasses ?? []
-        if !protocols.contains(where: { $0 == NetCheckerURLProtocol.self }) {
-            protocols.insert(NetCheckerURLProtocol.self, at: 0)
-            protocolClasses = protocols
-        }
-    }
-
-    /// Создать конфигурацию с NetChecker протоколом
-    static func withNetChecker() -> URLSessionConfiguration {
-        let config = URLSessionConfiguration.default
-        config.addNetCheckerProtocol()
-        return config
+    /// Перехватывать запросы этой сессии. Нужно только при уровне `.manual`.
+    public func addNetCheckerProtocol() {
+        protocolClasses = Self.withNetCheckerProtocol(protocolClasses)
     }
 }

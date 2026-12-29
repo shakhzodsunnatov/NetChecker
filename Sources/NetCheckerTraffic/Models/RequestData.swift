@@ -51,56 +51,17 @@ public struct RequestData: Codable, Sendable, Hashable {
         self.cookies = cookies
     }
 
-    /// Создать из URLRequest
+    /// Создать из URLRequest. Поток тела (`httpBodyStream`) не читается: прочитать его можно только один раз.
     public init(from request: URLRequest) {
-        self.url = request.url ?? URL(string: "about:blank")!
-        self.method = HTTPMethod(from: request)
-        self.headers = request.allHTTPHeaderFields ?? [:]
-
-        // Try to get body from httpBody first, then from httpBodyStream
-        if let httpBody = request.httpBody {
-            self.body = httpBody
-            self.bodySize = Int64(httpBody.count)
-        } else if let bodyStream = request.httpBodyStream {
-            // Read from httpBodyStream (used by Alamofire and others)
-            let bodyData = Self.readBodyStream(bodyStream)
-            self.body = bodyData
-            self.bodySize = Int64(bodyData?.count ?? 0)
-        } else {
-            self.body = nil
-            self.bodySize = 0
-        }
-
-        self.contentType = ContentType(headers: request.allHTTPHeaderFields)
-        self.cachePolicy = Self.cachePolicyString(request.cachePolicy)
-        self.timeoutInterval = request.timeoutInterval
-        self.cookies = Self.extractCookies(from: request)
-    }
-
-    /// Read data from an InputStream
-    private static func readBodyStream(_ stream: InputStream) -> Data? {
-        stream.open()
-        defer { stream.close() }
-
-        var data = Data()
-        let bufferSize = 4096
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-        defer { buffer.deallocate() }
-
-        while stream.hasBytesAvailable {
-            let bytesRead = stream.read(buffer, maxLength: bufferSize)
-            if bytesRead > 0 {
-                data.append(buffer, count: bytesRead)
-            } else if bytesRead < 0 {
-                // Error reading stream
-                return nil
-            } else {
-                // No more data
-                break
-            }
-        }
-
-        return data.isEmpty ? nil : data
+        self.init(
+            url: request.url ?? URL(fileURLWithPath: "/"),
+            method: HTTPMethod(from: request),
+            headers: request.allHTTPHeaderFields ?? [:],
+            body: request.httpBody,
+            cachePolicy: Self.cachePolicyString(request.cachePolicy),
+            timeoutInterval: request.timeoutInterval,
+            cookies: Self.extractCookies(from: request)
+        )
     }
 
     // MARK: - Computed Properties
@@ -115,42 +76,10 @@ public struct RequestData: Codable, Sendable, Hashable {
         url.path.isEmpty ? "/" : url.path
     }
 
-    /// Схема (http/https)
-    public var scheme: String {
-        url.scheme ?? "https"
-    }
-
-    /// Порт
-    public var port: Int? {
-        url.port
-    }
-
-    /// Query параметры
-    public var queryItems: [URLQueryItem] {
-        URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-    }
-
     /// Тело как строка (UTF-8)
     public var bodyString: String? {
         guard let body = body else { return nil }
         return String(data: body, encoding: .utf8)
-    }
-
-    /// Полный URL как строка
-    public var urlString: String {
-        url.absoluteString
-    }
-
-    /// Краткий путь для отображения
-    public var displayPath: String {
-        var result = path
-        if let query = url.query, !query.isEmpty {
-            result += "?\(query.prefix(50))"
-            if query.count > 50 {
-                result += "..."
-            }
-        }
-        return result
     }
 
     // MARK: - Helper Methods
@@ -236,13 +165,13 @@ public struct TrafficMetadata: Codable, Sendable, Hashable {
     /// Query параметры
     public var queryItems: [QueryItem]
 
-    /// Сторонний ли запрос (не наш бэкенд)
-    public var isThirdParty: Bool
+    /// Мок, который подставил ответ или ошибку
+    public var mockName: String?
 
-    /// Источник SDK (эвристика)
-    public var sdkSource: String?
+    /// Окружение, на которое перенаправлен запрос
+    public var environmentName: String?
 
-    /// Пользовательские теги
+    /// Метки MCP-записей
     public var tags: [String]
 
     /// MCP-источник (nil для обычного трафика)
@@ -254,8 +183,8 @@ public struct TrafficMetadata: Codable, Sendable, Hashable {
         scheme: String = "https",
         port: Int? = nil,
         queryItems: [QueryItem] = [],
-        isThirdParty: Bool = false,
-        sdkSource: String? = nil,
+        mockName: String? = nil,
+        environmentName: String? = nil,
         tags: [String] = [],
         mcpSource: MCPSourceInfo? = nil
     ) {
@@ -264,28 +193,25 @@ public struct TrafficMetadata: Codable, Sendable, Hashable {
         self.scheme = scheme
         self.port = port
         self.queryItems = queryItems
-        self.isThirdParty = isThirdParty
-        self.sdkSource = sdkSource
+        self.mockName = mockName
+        self.environmentName = environmentName
         self.tags = tags
         self.mcpSource = mcpSource
     }
 
     public init(from url: URL) {
-        self.host = url.host ?? ""
-        self.path = url.path.isEmpty ? "/" : url.path
-        self.scheme = url.scheme ?? "https"
-        self.port = url.port
-        self.queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?.map { QueryItem(name: $0.name, value: $0.value) } ?? []
-        self.isThirdParty = false
-        self.sdkSource = nil
-        self.tags = []
-        self.mcpSource = nil
+        self.init(
+            host: url.host ?? "",
+            path: url.path.isEmpty ? "/" : url.path,
+            scheme: url.scheme ?? "https",
+            port: url.port,
+            queryItems: URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.map { QueryItem(name: $0.name, value: $0.value) } ?? []
+        )
     }
 }
 
-public struct QueryItem: Codable, Sendable, Hashable, Identifiable {
-    public var id: String { name }
+public struct QueryItem: Codable, Sendable, Hashable {
     public var name: String
     public var value: String?
 

@@ -29,20 +29,14 @@ public struct RequestTimings: Codable, Sendable, Hashable {
     /// Was proxy used
     public var proxyConnection: Bool
 
-    /// Protocol name (h2, http/1.1, etc.)
+    /// Протокол: `h2`, `h3`, `http/1.1`
     public var protocolName: String?
 
-    /// Local address
-    public var localAddress: String?
+    /// Версия TLS
+    public var tlsVersion: String?
 
-    /// Local port
-    public var localPort: Int?
-
-    /// Remote address
+    /// Адрес сервера вместе с портом
     public var remoteAddress: String?
-
-    /// Remote port
-    public var remotePort: Int?
 
     // MARK: - Initialization
 
@@ -57,10 +51,8 @@ public struct RequestTimings: Codable, Sendable, Hashable {
         connectionReused: Bool = false,
         proxyConnection: Bool = false,
         protocolName: String? = nil,
-        localAddress: String? = nil,
-        localPort: Int? = nil,
-        remoteAddress: String? = nil,
-        remotePort: Int? = nil
+        tlsVersion: String? = nil,
+        remoteAddress: String? = nil
     ) {
         self.dnsLookup = dnsLookup
         self.tcpConnect = tcpConnect
@@ -72,99 +64,38 @@ public struct RequestTimings: Codable, Sendable, Hashable {
         self.connectionReused = connectionReused
         self.proxyConnection = proxyConnection
         self.protocolName = protocolName
-        self.localAddress = localAddress
-        self.localPort = localPort
+        self.tlsVersion = tlsVersion
         self.remoteAddress = remoteAddress
-        self.remotePort = remotePort
     }
 
-    #if !os(watchOS)
-    /// Создать из URLSessionTaskTransactionMetrics
-    @available(iOS 13.0, macOS 10.15, tvOS 13.0, *)
+    /// Создать из метрик URLSession
     public init(from metrics: URLSessionTaskTransactionMetrics) {
-        // Calculate durations from date intervals
-        let fetchStart = metrics.fetchStartDate ?? Date()
-
-        // DNS lookup
-        if let dnsStart = metrics.domainLookupStartDate,
-           let dnsEnd = metrics.domainLookupEndDate {
-            self.dnsLookup = dnsEnd.timeIntervalSince(dnsStart)
-        } else {
-            self.dnsLookup = 0
+        func interval(_ start: Date?, _ end: Date?) -> TimeInterval? {
+            guard let start, let end else { return nil }
+            return max(0, end.timeIntervalSince(start))
         }
 
-        // TCP connect
-        if let connectStart = metrics.connectStartDate,
-           let connectEnd = metrics.connectEndDate {
-            self.tcpConnect = connectEnd.timeIntervalSince(connectStart)
-        } else {
-            self.tcpConnect = 0
+        let tls = interval(metrics.secureConnectionStartDate, metrics.secureConnectionEndDate)
+        // connectEnd включает TLS-рукопожатие, поэтому вычитаем его из времени соединения
+        let connect = interval(metrics.connectStartDate, metrics.connectEndDate) ?? 0
+        let address = metrics.remoteAddress.map { host in
+            metrics.remotePort.map { "\(host):\($0)" } ?? host
         }
 
-        // TLS handshake
-        if let secureStart = metrics.secureConnectionStartDate,
-           let secureEnd = metrics.secureConnectionEndDate {
-            self.tlsHandshake = secureEnd.timeIntervalSince(secureStart)
-        } else {
-            self.tlsHandshake = nil
-        }
-
-        // Request send
-        if let requestStart = metrics.requestStartDate,
-           let requestEnd = metrics.requestEndDate {
-            self.requestSend = requestEnd.timeIntervalSince(requestStart)
-        } else {
-            self.requestSend = 0
-        }
-
-        // Server wait (TTFB)
-        if let requestEnd = metrics.requestEndDate,
-           let responseStart = metrics.responseStartDate {
-            self.serverWait = responseStart.timeIntervalSince(requestEnd)
-        } else {
-            self.serverWait = 0
-        }
-
-        // Response receive
-        if let responseStart = metrics.responseStartDate,
-           let responseEnd = metrics.responseEndDate {
-            self.responseReceive = responseEnd.timeIntervalSince(responseStart)
-        } else {
-            self.responseReceive = 0
-        }
-
-        // Total
-        if let responseEnd = metrics.responseEndDate {
-            self.total = responseEnd.timeIntervalSince(fetchStart)
-        } else {
-            self.total = dnsLookup + tcpConnect + (tlsHandshake ?? 0) + requestSend + serverWait + responseReceive
-        }
-
-        // Connection info
-        self.connectionReused = metrics.isReusedConnection
-        self.proxyConnection = metrics.isProxyConnection
-
-        // Protocol
-        if let version = metrics.negotiatedTLSProtocolVersion {
-            self.protocolName = Self.tlsVersionString(version)
-        } else {
-            self.protocolName = nil
-        }
-
-        // Addresses
-        if let endpoint = metrics.localAddress {
-            self.localAddress = "\(endpoint)"
-        } else {
-            self.localAddress = nil
-        }
-        self.localPort = nil // Port is part of the endpoint string
-
-        if let endpoint = metrics.remoteAddress {
-            self.remoteAddress = "\(endpoint)"
-        } else {
-            self.remoteAddress = nil
-        }
-        self.remotePort = nil // Port is part of the endpoint string
+        self.init(
+            dnsLookup: interval(metrics.domainLookupStartDate, metrics.domainLookupEndDate) ?? 0,
+            tcpConnect: max(0, connect - (tls ?? 0)),
+            tlsHandshake: tls,
+            requestSend: interval(metrics.requestStartDate, metrics.requestEndDate) ?? 0,
+            serverWait: interval(metrics.requestEndDate, metrics.responseStartDate) ?? 0,
+            responseReceive: interval(metrics.responseStartDate, metrics.responseEndDate) ?? 0,
+            total: interval(metrics.fetchStartDate, metrics.responseEndDate) ?? 0,
+            connectionReused: metrics.isReusedConnection,
+            proxyConnection: metrics.isProxyConnection,
+            protocolName: metrics.networkProtocolName,
+            tlsVersion: metrics.negotiatedTLSProtocolVersion.map(Self.tlsVersionString),
+            remoteAddress: address
+        )
     }
 
     private static func tlsVersionString(_ version: tls_protocol_version_t) -> String {
@@ -175,95 +106,14 @@ public struct RequestTimings: Codable, Sendable, Hashable {
         case .TLSv13: return "TLS 1.3"
         case .DTLSv10: return "DTLS 1.0"
         case .DTLSv12: return "DTLS 1.2"
-        default: return "Unknown"
+        @unknown default: return "TLS"
         }
     }
-    #endif
 
     // MARK: - Computed Properties
 
-    /// Время до первого байта (DNS + TCP + TLS + Send + Wait)
+    /// Время до первого байта (DNS + TCP + TLS + отправка + ожидание)
     public var timeToFirstByte: TimeInterval {
         dnsLookup + tcpConnect + (tlsHandshake ?? 0) + requestSend + serverWait
-    }
-
-    /// Время соединения (DNS + TCP + TLS)
-    public var connectionTime: TimeInterval {
-        dnsLookup + tcpConnect + (tlsHandshake ?? 0)
-    }
-
-    /// Форматированное общее время
-    public var formattedTotal: String {
-        formatDuration(total)
-    }
-
-    /// Все фазы как массив для визуализации
-    public var phases: [TimingPhase] {
-        var result: [TimingPhase] = []
-
-        if dnsLookup > 0 {
-            result.append(TimingPhase(name: "DNS", duration: dnsLookup, colorName: "blue"))
-        }
-
-        if tcpConnect > 0 {
-            result.append(TimingPhase(name: "TCP", duration: tcpConnect, colorName: "green"))
-        }
-
-        if let tls = tlsHandshake, tls > 0 {
-            result.append(TimingPhase(name: "TLS", duration: tls, colorName: "purple"))
-        }
-
-        if requestSend > 0 {
-            result.append(TimingPhase(name: "Send", duration: requestSend, colorName: "orange"))
-        }
-
-        if serverWait > 0 {
-            result.append(TimingPhase(name: "Wait", duration: serverWait, colorName: "yellow"))
-        }
-
-        if responseReceive > 0 {
-            result.append(TimingPhase(name: "Receive", duration: responseReceive, colorName: "cyan"))
-        }
-
-        return result
-    }
-
-    private func formatDuration(_ duration: TimeInterval) -> String {
-        if duration < 0.001 {
-            return "<1 ms"
-        } else if duration < 1 {
-            return String(format: "%.0f ms", duration * 1000)
-        } else if duration < 60 {
-            return String(format: "%.2f s", duration)
-        } else {
-            let minutes = Int(duration / 60)
-            let seconds = duration.truncatingRemainder(dividingBy: 60)
-            return String(format: "%d min %.0f s", minutes, seconds)
-        }
-    }
-}
-
-// MARK: - Timing Phase
-
-public struct TimingPhase: Codable, Sendable, Hashable, Identifiable {
-    public var id: String { name }
-    public let name: String
-    public let duration: TimeInterval
-    public let colorName: String
-
-    /// Форматированная длительность
-    public var formattedDuration: String {
-        if duration < 0.001 {
-            return "<1 ms"
-        } else if duration < 1 {
-            return String(format: "%.0f ms", duration * 1000)
-        } else {
-            return String(format: "%.2f s", duration)
-        }
-    }
-
-    /// Длительность в миллисекундах
-    public var durationMs: Double {
-        duration * 1000
     }
 }

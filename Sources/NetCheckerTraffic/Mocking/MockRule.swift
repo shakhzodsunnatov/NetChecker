@@ -1,32 +1,33 @@
 import Foundation
 
-/// Правило мока
+/// Правило мока: каким запросам и что отвечать
 public struct MockRule: Codable, Sendable, Identifiable {
-    /// Идентификатор
     public var id: UUID
 
-    /// Название правила
+    /// Название в списке
     public var name: String
 
     /// Включено ли правило
     public var isEnabled: Bool
 
-    /// Приоритет (выше = проверяется раньше)
+    /// Если подходят несколько правил, срабатывает правило с большим приоритетом,
+    /// а при равном — добавленное раньше
     public var priority: Int
 
-    /// Критерии соответствия
+    /// Каким запросам отвечать
     public var matching: MockMatching
 
-    /// Действие при срабатывании
+    /// Что делать с запросом
     public var action: MockAction
 
-    /// Лимиты
+    /// Когда перестать срабатывать
     public var limits: MockLimits?
 
-    /// Счетчик срабатываний
-    public var activationCount: Int
+    /// Сколько раз правило сработало с запуска приложения
+    public internal(set) var activationCount = 0
 
-    // MARK: - Initialization
+    /// Набор, в котором правило описано. `nil` — правило добавлено отдельно.
+    public internal(set) var collectionID: String?
 
     public init(
         id: UUID = UUID(),
@@ -44,214 +45,80 @@ public struct MockRule: Codable, Sendable, Identifiable {
         self.matching = matching
         self.action = action
         self.limits = limits
-        self.activationCount = 0
     }
 
-    // MARK: - Methods
-
-    /// Проверить соответствие запроса
-    public func matches(request: URLRequest) -> Bool {
-        guard isEnabled else { return false }
-
-        // Check limits
-        if let limits = limits {
-            if let maxActivations = limits.maxActivations, activationCount >= maxActivations {
-                return false
-            }
-            if let expiresAt = limits.expiresAt, expiresAt < Date() {
-                return false
-            }
-        }
-
-        return matching.matches(request: request)
+    // Счётчик действует до перезапуска приложения, а правила наборов описаны в коде — их не сохраняем
+    private enum CodingKeys: String, CodingKey {
+        case id, name, isEnabled, priority, matching, action, limits
     }
 }
 
-// MARK: - Mock Matching
+// MARK: - Action
 
-public struct MockMatching: Codable, Sendable {
-    /// URL паттерн (regex или wildcard)
-    public var urlPattern: String?
-
-    /// HTTP метод (nil = любой)
-    public var method: HTTPMethod?
-
-    /// Хост
-    public var host: String?
-
-    /// Требуемые заголовки
-    public var headers: [String: String]?
-
-    /// Body содержит
-    public var bodyContains: String?
-
-    public init(
-        urlPattern: String? = nil,
-        method: HTTPMethod? = nil,
-        host: String? = nil,
-        headers: [String: String]? = nil,
-        bodyContains: String? = nil
-    ) {
-        self.urlPattern = urlPattern
-        self.method = method
-        self.host = host
-        self.headers = headers
-        self.bodyContains = bodyContains
-    }
-
-    /// Проверить соответствие
-    public func matches(request: URLRequest) -> Bool {
-        // Check URL pattern
-        if let pattern = urlPattern {
-            guard let url = request.url else { return false }
-
-            if pattern.contains("*") {
-                // Wildcard matching
-                let regexPattern = pattern
-                    .replacingOccurrences(of: ".", with: "\\.")
-                    .replacingOccurrences(of: "*", with: ".*")
-
-                if let regex = try? NSRegularExpression(pattern: regexPattern, options: .caseInsensitive) {
-                    let urlString = url.absoluteString
-                    let range = NSRange(urlString.startIndex..., in: urlString)
-                    if regex.firstMatch(in: urlString, options: [], range: range) == nil {
-                        return false
-                    }
-                }
-            } else {
-                // Exact match
-                if !url.absoluteString.lowercased().contains(pattern.lowercased()) {
-                    return false
-                }
-            }
-        }
-
-        // Check method
-        if let method = method {
-            if HTTPMethod(from: request) != method {
-                return false
-            }
-        }
-
-        // Check host
-        if let host = host {
-            guard let requestHost = request.url?.host?.lowercased(),
-                  requestHost == host.lowercased() else {
-                return false
-            }
-        }
-
-        // Check headers
-        if let requiredHeaders = headers {
-            guard let requestHeaders = request.allHTTPHeaderFields else { return false }
-
-            for (key, value) in requiredHeaders {
-                guard let headerValue = requestHeaders[key], headerValue == value else {
-                    return false
-                }
-            }
-        }
-
-        // Check body contains
-        if let bodyContains = bodyContains {
-            guard let body = request.httpBody,
-                  let bodyString = String(data: body, encoding: .utf8),
-                  bodyString.contains(bodyContains) else {
-                return false
-            }
-        }
-
-        return true
-    }
-
-    // MARK: - Convenience Initializers
-
-    public static func url(_ pattern: String) -> MockMatching {
-        MockMatching(urlPattern: pattern)
-    }
-
-    public static func url(_ pattern: String, method: HTTPMethod) -> MockMatching {
-        MockMatching(urlPattern: pattern, method: method)
-    }
-}
-
-// MARK: - Mock Action
-
-public enum MockAction: Codable, Sendable {
-    /// Вернуть mock response
+/// Что делать с запросом, который подошёл под правило
+public enum MockAction: Codable, Sendable, Hashable {
+    /// Ответить заранее заданным ответом, в сеть не ходить
     case respond(MockResponse)
 
-    /// Вернуть ошибку
+    /// Вернуть сетевую ошибку
     case error(MockError)
 
-    /// Только задержка (ответ реальный)
+    /// Подождать и выполнить настоящий запрос
     case delay(seconds: TimeInterval)
 
-    /// Пропустить в сеть
+    /// Выполнить настоящий запрос, даже если подходит другое правило с меньшим приоритетом
     case passthrough
-
-    /// Модифицировать реальный ответ
-    case modifyResponse(statusCode: Int?, headers: [String: String]?)
 }
 
-// MARK: - Mock Response
+// MARK: - Response
 
-public struct MockResponse: Codable, Sendable {
+/// Ответ мока
+public struct MockResponse: Codable, Sendable, Hashable {
     /// Статус-код
     public var statusCode: Int
 
     /// Заголовки
     public var headers: [String: String]
 
-    /// Тело ответа
+    /// Тело
     public var body: Data?
 
-    /// Задержка перед ответом
+    /// Задержка перед ответом в секундах
     public var delay: TimeInterval?
-
-    /// Override request body (for passthrough or recording)
-    public var requestBodyOverride: Data?
 
     public init(
         statusCode: Int = 200,
         headers: [String: String] = [:],
         body: Data? = nil,
-        delay: TimeInterval? = nil,
-        requestBodyOverride: Data? = nil
+        delay: TimeInterval? = nil
     ) {
         self.statusCode = statusCode
         self.headers = headers
         self.body = body
         self.delay = delay
-        self.requestBodyOverride = requestBodyOverride
     }
 
-    // MARK: - Convenience Initializers
-
+    /// Ответ из строки JSON
     public static func json(_ json: String, statusCode: Int = 200) -> MockResponse {
-        MockResponse(
-            statusCode: statusCode,
-            headers: ["Content-Type": "application/json"],
-            body: json.data(using: .utf8)
-        )
+        MockResponse(statusCode: statusCode, headers: ["Content-Type": "application/json"], body: Data(json.utf8))
     }
 
-    public static func json(_ object: Encodable, statusCode: Int = 200) -> MockResponse? {
-        guard let data = try? JSONEncoder().encode(object) else { return nil }
-        return MockResponse(
-            statusCode: statusCode,
-            headers: ["Content-Type": "application/json"],
-            body: data
-        )
+    /// Ответ из объекта. `nil`, если объект не кодируется в JSON.
+    public static func json(_ object: some Encodable, statusCode: Int = 200) -> MockResponse? {
+        (try? JSONEncoder().encode(object)).map {
+            MockResponse(statusCode: statusCode, headers: ["Content-Type": "application/json"], body: $0)
+        }
     }
 
+    /// Ответ без тела
     public static func empty(statusCode: Int = 200) -> MockResponse {
         MockResponse(statusCode: statusCode)
     }
 }
 
-// MARK: - Mock Error
+// MARK: - Error
 
+/// Сетевая ошибка мока
 public enum MockError: Codable, Sendable, Hashable {
     case noConnection
     case timeout
@@ -259,29 +126,27 @@ public enum MockError: Codable, Sendable, Hashable {
     case sslError
     case custom(code: Int, domain: String, description: String)
 
+    /// Ошибка, которую получит приложение
     public var nsError: NSError {
         switch self {
-        case .noConnection:
-            return NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
-        case .timeout:
-            return NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
-        case .dnsFailure:
-            return NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
-        case .sslError:
-            return NSError(domain: NSURLErrorDomain, code: NSURLErrorSecureConnectionFailed)
+        case .noConnection: return URLError(.notConnectedToInternet) as NSError
+        case .timeout: return URLError(.timedOut) as NSError
+        case .dnsFailure: return URLError(.cannotFindHost) as NSError
+        case .sslError: return URLError(.secureConnectionFailed) as NSError
         case .custom(let code, let domain, let description):
             return NSError(domain: domain, code: code, userInfo: [NSLocalizedDescriptionKey: description])
         }
     }
 }
 
-// MARK: - Mock Limits
+// MARK: - Limits
 
-public struct MockLimits: Codable, Sendable {
-    /// Максимальное количество срабатываний
+/// Ограничения правила. Счётчик срабатываний обнуляется при запуске приложения и при повторном включении правила.
+public struct MockLimits: Codable, Sendable, Hashable {
+    /// Сколько раз правило сработает
     public var maxActivations: Int?
 
-    /// Истекает в
+    /// До какого момента правило действует
     public var expiresAt: Date?
 
     public init(maxActivations: Int? = nil, expiresAt: Date? = nil) {
@@ -289,15 +154,13 @@ public struct MockLimits: Codable, Sendable {
         self.expiresAt = expiresAt
     }
 
-    public static func once() -> MockLimits {
-        MockLimits(maxActivations: 1)
-    }
+    public static func once() -> MockLimits { MockLimits(maxActivations: 1) }
+    public static func times(_ count: Int) -> MockLimits { MockLimits(maxActivations: count) }
+    public static func until(_ date: Date) -> MockLimits { MockLimits(expiresAt: date) }
 
-    public static func times(_ count: Int) -> MockLimits {
-        MockLimits(maxActivations: count)
-    }
-
-    public static func until(_ date: Date) -> MockLimits {
-        MockLimits(expiresAt: date)
+    func allows(activations: Int, at date: Date = Date()) -> Bool {
+        if let maxActivations, activations >= maxActivations { return false }
+        if let expiresAt, date >= expiresAt { return false }
+        return true
     }
 }

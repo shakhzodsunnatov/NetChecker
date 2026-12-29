@@ -120,37 +120,88 @@ final class MCPTests: XCTestCase {
 
     // MARK: - MCPRequestParser
 
+    private func parse(_ raw: String) -> MCPHTTPRequest? {
+        guard case .complete(let request) = MCPRequestParser.parse(Data(raw.utf8), maxBodySize: 100) else { return nil }
+        return request
+    }
+
+    private func rejection(_ raw: String) -> Int? {
+        guard case .invalid(let response) = MCPRequestParser.parse(Data(raw.utf8), maxBodySize: 100) else { return nil }
+        return response.statusCode
+    }
+
     func testParseValidHTTPRequest() {
-        let raw = "POST /log HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"test\": true}"
-        let data = Data(raw.utf8)
+        let request = parse("POST /log HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"test\": true}")
 
-        let request = MCPRequestParser.parse(data)
-
-        XCTAssertNotNil(request)
         XCTAssertEqual(request?.method, "POST")
         XCTAssertEqual(request?.path, "/log")
-        XCTAssertEqual(request?.contentType, "application/json")
-        XCTAssertNotNil(request?.body)
+        XCTAssertEqual(request?.headers["content-type"], "application/json")
+        XCTAssertEqual(request?.body, Data(#"{"test": true}"#.utf8))
     }
 
     func testParseGETRequest() {
-        let raw = "GET /status HTTP/1.1\r\nHost: localhost:9876\r\n\r\n"
-        let data = Data(raw.utf8)
+        let request = parse("GET /status?limit=5 HTTP/1.1\r\nHost: localhost:9876\r\n\r\n")
 
-        let request = MCPRequestParser.parse(data)
-
-        XCTAssertNotNil(request)
         XCTAssertEqual(request?.method, "GET")
-        XCTAssertEqual(request?.path, "/status")
+        XCTAssertEqual(request?.cleanPath, "/status")
+        XCTAssertEqual(request?.queryInt("limit"), 5)
         XCTAssertNil(request?.body)
     }
 
-    func testParseIncompleteRequest() {
-        let raw = "POST /log HTTP/1.1\r\nContent-Type: application/json\r\n"
-        let data = Data(raw.utf8)
+    func testParserWaitsForTheRestOfTheRequest() {
+        for raw in ["POST /log HTTP/1.1\r\nContent-Type: application/json\r\n",
+                    "POST /log HTTP/1.1\r\nContent-Length: 14\r\n\r\n{\"test\""] {
+            guard case .incomplete = MCPRequestParser.parse(Data(raw.utf8)) else {
+                return XCTFail("Запрос пришёл не полностью, а парсер его уже разобрал: \(raw)")
+            }
+        }
+    }
 
-        let request = MCPRequestParser.parse(data)
-        XCTAssertNil(request) // Нет завершения заголовков
+    func testParserRejectsBadRequests() {
+        XCTAssertEqual(rejection("nonsense\r\n\r\n"), 400)
+        XCTAssertEqual(rejection("POST / HTTP/1.1\r\nContent-Length: -5\r\n\r\n"), 400)
+        XCTAssertEqual(rejection("POST / HTTP/1.1\r\nContent-Length: 101\r\n\r\n"), 413)
+        XCTAssertEqual(rejection("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"), 411)
+    }
+
+    // MARK: - Доступ к серверу
+
+    func testServerRefusesWebPagesAndWrongTokens() {
+        func refusal(_ headers: [String: String], token: String? = nil) -> Int? {
+            let request = MCPHTTPRequest(method: "GET", path: "/records", headers: headers, body: nil)
+            return MCPServer.refusal(for: request, token: token)?.statusCode
+        }
+        XCTAssertNil(refusal(["host": "192.168.1.5:9876"]))
+        XCTAssertNil(refusal(["host": "localhost:9876"]))
+        XCTAssertNil(refusal(["host": "my-iphone.local:9876"]))
+        XCTAssertEqual(refusal(["host": "evil.example:9876"]), 403)
+        XCTAssertEqual(refusal(["host": "localhost:9876", "origin": "https://evil.example"]), 403)
+        XCTAssertEqual(refusal(["host": "localhost:9876"], token: "secret"), 401)
+        XCTAssertNil(refusal(["host": "localhost:9876", "authorization": "Bearer secret"], token: "secret"))
+    }
+
+    func testErrorsFilterFindsServerErrorsBeforeApplyingTheLimit() async throws {
+        let store = TrafficStore.shared
+        store.clear()
+        defer { store.clear() }
+        for index in 0..<10 {
+            var record = TrafficRecord(request: RequestData(url: URL(string: "https://api.test.com/\(index)")!))
+            record.complete(with: ResponseData(statusCode: index == 0 ? 500 : 200))
+            store.add(record)
+        }
+        let request = MCPHTTPRequest(method: "GET", path: "/records?filter=errors&limit=3", headers: [:], body: nil)
+        let response = await MCPRouter().handle(request)
+        let json = try JSONSerialization.jsonObject(with: XCTUnwrap(response.body)) as? [String: Any]
+        XCTAssertEqual(json?["returned"] as? Int, 1)
+    }
+
+    func testToolNameWithSpacesDoesNotCrash() {
+        let entry = MCPLogEntry(
+            operationType: .commandExecution,
+            source: MCPSourceInfo(toolName: "my tool / [x]", sessionId: "s1"),
+            payload: .raw("text")
+        )
+        XCTAssertEqual(MCPRecordMapper.record(from: entry).url.scheme, "mcp")
     }
 
     // MARK: - MCPSchemaValidator
@@ -275,7 +326,7 @@ final class MCPTests: XCTestCase {
             tags: ["auth"]
         )
 
-        let record = MCPRouter.convertToTrafficRecord(entry)
+        let record = MCPRecordMapper.record(from: entry)
 
         XCTAssertEqual(record.url.absoluteString, "https://api.example.com/users")
         XCTAssertEqual(record.method, .get)
@@ -298,7 +349,7 @@ final class MCPTests: XCTestCase {
             ))
         )
 
-        let record = MCPRouter.convertToTrafficRecord(entry)
+        let record = MCPRecordMapper.record(from: entry)
 
         XCTAssertTrue(record.url.absoluteString.contains("mcp://"))
         XCTAssertTrue(record.url.absoluteString.contains("cursor"))
@@ -334,6 +385,6 @@ final class MCPTests: XCTestCase {
                 statusCode: 200
             ))
         )
-        return MCPRouter.convertToTrafficRecord(entry)
+        return MCPRecordMapper.record(from: entry)
     }
 }

@@ -6,3 +6,9 @@ DerivedData/
 .swiftpm/configuration/registries.json
 .swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
 .netrc
+
+# Граф знаний graphify (локальный, пересобирается автоматически git-хуками)
+graphify-out/
+# Хуки graphify для Claude Code: содержат абсолютный путь этой машины
+.claude/settings.json
+.claude/settings.local.json
